@@ -68,7 +68,7 @@
     "pdf-parse": "^2.4.5",
     "pg": "^8.22.0",
     "pino": "^10.3.1",
-    "posthog-js": "^1.404.1",
+    "posthog-js": "^1.407.2",
     "posthog-node": "^5.45.2",
     "pptxgenjs": "^4.0.1",
     "prisma": "^7.8.0",
