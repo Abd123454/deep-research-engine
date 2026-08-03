@@ -92,11 +92,17 @@ export function getUserId(req: NextRequest): string {
     // leakage if they reach this branch.
     return `anon:${FALLBACK_USER_ID}`;
   }
-  // Auth not configured. Single-tenant dev mode.
-  logger.warn(
-    { module: "auth" },
-    "Auth not configured — using fallback userId 'default'. Set AUTH_USERNAME/AUTH_PASSWORD to enable multi-tenant isolation."
-  );
+  // Auth not configured. Two sub-cases:
+  //   - AUTH_DEV_BYPASS=1 — operator explicitly opted into bypass mode
+  //     (single-tenant dev/preview). Silent — this is the expected setup.
+  //   - otherwise — warn loudly so the operator knows multi-tenant
+  //     isolation is OFF and any caller can read the "default" bucket.
+  if (!isAuthOptional()) {
+    logger.warn(
+      { module: "auth" },
+      "Auth not configured — using fallback userId 'default'. Set AUTH_USERNAME/AUTH_PASSWORD to enable multi-tenant isolation."
+    );
+  }
   return FALLBACK_USER_ID;
 }
 

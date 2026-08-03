@@ -48,7 +48,7 @@ export interface LLMCompletionResult {
 }
 
 export interface LLMProviderInterface {
-  name: "nvidia" | "openai" | "anthropic" | "ollama";
+  name: "nvidia" | "openai" | "anthropic" | "ollama" | "zai";
   smart(opts: LLMCompletionOptions): Promise<LLMCompletionResult>;
   fast(opts: LLMCompletionOptions): Promise<LLMCompletionResult>;
   models: string[];

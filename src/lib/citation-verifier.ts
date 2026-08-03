@@ -97,8 +97,8 @@ export function extractCitations(report: string): { url: string; citedText: stri
   const inlinePattern = /\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g;
   let match: RegExpExecArray | null;
   while ((match = inlinePattern.exec(report)) !== null) {
-    const citedText = match[1]!.trim();
-    const url = match[2]!.trim();
+    const citedText = (match[1] ?? "").trim();
+    const url = (match[2] ?? "").trim();
     if (!seen.has(url)) {
       seen.add(url);
       citations.push({ url, citedText });
@@ -123,7 +123,7 @@ export function extractCitations(report: string): { url: string; citedText: stri
     const refPattern = /\[(\d+)\]/g;
     let refMatch: RegExpExecArray | null;
     while ((refMatch = refPattern.exec(body)) !== null) {
-      const refNum = refMatch[1]!;
+      const refNum = refMatch[1] ?? "";
       const url = refUrls.get(refNum);
       if (url && !seen.has(url)) {
         seen.add(url);
@@ -147,7 +147,7 @@ export function extractCitations(report: string): { url: string; citedText: stri
   // 3. Plain URLs in Sources section (e.g. "— github.com https://...")
   const plainUrlPattern = /(https?:\/\/[^\s)\]]+)/g;
   while ((match = plainUrlPattern.exec(report)) !== null) {
-    const url = match[1]!.trim();
+    const url = (match[1] ?? "").trim();
     if (!seen.has(url)) {
       seen.add(url);
       citations.push({ url, citedText: "" });
@@ -198,7 +198,7 @@ function isTextSupported(citedText: string, sourceText: string): { supported: bo
   // 30% phrase match = verified (fuzzy — the LLM paraphrases).
   if (matchRatio >= 0.3) {
     // Find the best matching excerpt.
-    const bestPhrase = matchedPhrases[0] || phrases[0]!;
+    const bestPhrase = matchedPhrases[0] || phrases[0] || "";
     const idx = source.indexOf(bestPhrase.toLowerCase());
     const start = Math.max(0, idx - 100);
     const end = Math.min(sourceText.length, idx + 300);
@@ -345,7 +345,7 @@ export function detectContradiction(
       // Match the term as a whole token (allowing trailing punctuation
       // already stripped by the regex above on the claim side; on the
       // source side we strip trailing punctuation here).
-      const tok = sourceTokens[i]!.replace(/[^a-z0-9'-]/g, "");
+      const tok = (sourceTokens[i] ?? "").replace(/[^a-z0-9'-]/g, "");
       if (tok !== term) continue;
 
       totalMatches++;

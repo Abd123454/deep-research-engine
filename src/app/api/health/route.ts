@@ -44,13 +44,20 @@ export async function GET() {
     }
   }
 
-  // LLM provider check — at least one of the four supported providers
-  // must be configured for chat/research/swarm to function.
+  // LLM provider check — at least one of the supported providers must be
+  // configured for chat/research/swarm to function. The Z.AI in-process
+  // SDK is always considered available unless explicitly disabled (it
+  // loads lazily on first call and requires no operator key in the
+  // Z.AI sandbox).
   const hasNvidia = !!env("NVIDIA_API_KEY");
   const hasOpenAI = !!env("OPENAI_API_KEY");
   const hasAnthropic = !!env("ANTHROPIC_API_KEY");
   const hasOllama = !!env("OLLAMA_URL");
-  checks.llm = (hasNvidia || hasOpenAI || hasAnthropic || hasOllama) ? "ok" : "degraded";
+  const zaiDisabled = env("ZAI_DISABLED") === "1" || env("ZAI_DISABLED") === "true";
+  const hasZai = !zaiDisabled;
+  checks.llm = (hasNvidia || hasOpenAI || hasAnthropic || hasOllama || hasZai)
+    ? "ok"
+    : "degraded";
 
   // Overall status.
   const allOk = Object.values(checks).every((s) => s === "ok");

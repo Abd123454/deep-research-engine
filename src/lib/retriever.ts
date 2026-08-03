@@ -39,7 +39,10 @@ const USER_AGENTS = [
 ];
 
 function randomUA(): string {
-  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)]!;
+  // USER_AGENTS is a module-level const with hardcoded entries; the
+  // index is bounded by its length, so the lookup is always defined.
+  // Use a safe fallback to satisfy the no-non-null-assertion lint rule.
+  return USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)] ?? USER_AGENTS[0] ?? "";
 }
 
 // Convert a natural-language sub-question into search keywords.
@@ -163,8 +166,9 @@ function toCoreTopic(query: string): string {
 function toPrimaryTopic(query: string): string {
   const tokens = tokenize(query);
   for (let i = 0; i < tokens.length; i++) {
-    if (scoreToken(tokens[i]!, i) >= 4) {
-      return tokens[i]!;
+    const tok = tokens[i];
+    if (tok && scoreToken(tok, i) >= 4) {
+      return tok;
     }
   }
   return toKeywords(query).split(" ")[0] || query;
@@ -275,11 +279,13 @@ function parseHtmlResults(html: string, num: number): SearchResultItem[] {
 
   const max = Math.min(num, 30, links.length);
   for (let i = 0; i < max; i++) {
+    const link = links[i];
+    if (!link) continue;
     results.push({
-      url: links[i]!.url,
-      name: links[i]!.title,
+      url: link.url,
+      name: link.title,
       snippet: snippets[i] || "",
-      host_name: safeHost(links[i]!.url),
+      host_name: safeHost(link.url),
       rank: i + 1,
       date: "",
       favicon: "",
@@ -332,11 +338,14 @@ async function ddgLiteSearch(
 
   const max = Math.min(num, links.length);
   for (let i = 0; i < max; i++) {
+    const link = links[i];
+    if (!link) continue;
+    const snip = snippets[i] || "";
     results.push({
-      url: links[i]!,
-      name: snippets[i]?.slice(0, 120) || links[i]!,
-      snippet: snippets[i] || "",
-      host_name: safeHost(links[i]!),
+      url: link,
+      name: snip.slice(0, 120) || link,
+      snippet: snip,
+      host_name: safeHost(link),
       rank: i + 1,
       date: "",
       favicon: "",

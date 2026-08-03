@@ -27,6 +27,7 @@ import { logger } from "./logger";
 import { OpenAIProvider } from "./llm-providers/openai";
 import { AnthropicProvider } from "./llm-providers/anthropic";
 import { OllamaProvider } from "./llm-providers/ollama";
+import { ZAIProvider } from "./llm-providers/zai";
 import { getCachedPrompt, setCachedPrompt } from "./prompt-cache";
 import { wrapUserQuery } from "./prompt-security";
 
@@ -47,6 +48,7 @@ import { wrapUserQuery } from "./prompt-security";
 
 const circuitState: Record<string, { failures: number; lastFailure: number; isOpen: boolean }> = {
   nvidia: { failures: 0, lastFailure: 0, isOpen: false },
+  zai: { failures: 0, lastFailure: 0, isOpen: false },
   openai: { failures: 0, lastFailure: 0, isOpen: false },
   anthropic: { failures: 0, lastFailure: 0, isOpen: false },
   ollama: { failures: 0, lastFailure: 0, isOpen: false },
@@ -110,9 +112,11 @@ function recordSuccess(provider: string): void {
  */
 export function __resetCircuitStateForTests(): void {
   for (const key of Object.keys(circuitState)) {
-    circuitState[key]!.failures = 0;
-    circuitState[key]!.lastFailure = 0;
-    circuitState[key]!.isOpen = false;
+    const state = circuitState[key];
+    if (!state) continue;
+    state.failures = 0;
+    state.lastFailure = 0;
+    state.isOpen = false;
   }
 }
 
@@ -158,8 +162,10 @@ export function getSmartModels(): string[] {
 }
 
 // Backward-compatible single model (first in the chain).
+// Falls back to a hardcoded default if SMART_LLM_MODELS is somehow empty
+// (envList() guarantees at least one entry, but defense-in-depth).
 export function getSmartModel(): string {
-  return getSmartModels()[0]!;
+  return getSmartModels()[0] ?? "meta/llama-3.1-70b-instruct";
 }
 
 export function getFastModel(): string {
@@ -491,7 +497,8 @@ async function nvidiaCompleteWithFallback(
   };
 
   for (let i = 0; i < models.length; i++) {
-    const model = models[i]!;
+    const model = models[i];
+    if (!model) continue;
     tried.push(model);
 
     if (opts.stream && tokensEmitted) {
@@ -576,6 +583,34 @@ async function crossProviderFallback(
   const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
   const triedProviders: string[] = ["nvidia"];
 
+  // 0. Z.AI in-process SDK (free, no key — first fallback when available)
+  //
+  // Z.AI is tried BEFORE OpenAI/Anthropic/Ollama because:
+  //   - It's free at point of use in the Z.AI sandbox.
+  //   - It requires no operator configuration.
+  //   - It's already initialized in this process.
+  // Operators who want to skip it can set ZAI_DISABLED=1.
+  if (!checkCircuit("zai")) {
+    logger.warn({ module: "llm-provider", provider: "zai" }, "Z.AI circuit open — skipping");
+  } else {
+    try {
+      const provider = new ZAIProvider();
+      if (provider.isAvailable()) {
+        const result = await provider.smart(opts);
+        recordSuccess("zai");
+        logger.info({ module: "llm-provider", provider: "zai" }, "Cross-provider fallback succeeded via Z.AI");
+        return { ...result, provider: result.provider as unknown as LLMProvider };
+      } else {
+        logger.debug({ module: "llm-provider", provider: "zai" }, "Z.AI SDK not available — skipping");
+      }
+    } catch (err) {
+      recordFailure("zai");
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn({ module: "llm-provider", provider: "zai", err: msg.slice(0, 120) }, "Cross-provider fallback failed");
+      triedProviders.push("zai");
+    }
+  }
+
   // 1. OpenAI
   if (env("OPENAI_API_KEY")) {
     if (!checkCircuit("openai")) {
@@ -653,10 +688,11 @@ async function nvidiaFast(
     const circuitErr = new Error(
       "NVIDIA circuit breaker is open (fast path) — falling through to cross-provider fallback."
     );
-    if (env("OPENAI_API_KEY") || env("ANTHROPIC_API_KEY") || env("OLLAMA_URL")) {
-      return await crossProviderFastFallback(opts, circuitErr);
-    }
-    throw circuitErr;
+    // Always try the cross-provider chain — Z.AI (the first fallback in
+    // crossProviderFastFallback) is available without any operator key
+    // in the Z.AI sandbox, so the chain is never empty even when
+    // OPENAI/ANTHROPIC/OLLAMA are all unset.
+    return await crossProviderFastFallback(opts, circuitErr);
   }
   try {
     const result = await withRetry(
@@ -669,15 +705,13 @@ async function nvidiaFast(
   } catch (err) {
     recordFailure("nvidia");
     const msg = err instanceof Error ? err.message : String(err);
-    // If NVIDIA fast fails with auth error and we have other providers, try them.
-    if (env("OPENAI_API_KEY") || env("ANTHROPIC_API_KEY") || env("OLLAMA_URL")) {
-      logger.warn(
-        { module: "llm-provider", err: msg.slice(0, 80) },
-        "NVIDIA fast model failed — trying cross-provider fast fallback"
-      );
-      return await crossProviderFastFallback(opts, err);
-    }
-    throw err;
+    // Always try cross-provider fallback — Z.AI is available without any
+    // operator key in the Z.AI sandbox, so the chain is never empty.
+    logger.warn(
+      { module: "llm-provider", err: msg.slice(0, 80) },
+      "NVIDIA fast model failed — trying cross-provider fast fallback"
+    );
+    return await crossProviderFastFallback(opts, err);
   }
 }
 
@@ -689,6 +723,26 @@ async function crossProviderFastFallback(
 ): Promise<LLMCompletionResult> {
   const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
   const triedProviders: string[] = ["nvidia"];
+
+  // 0. Z.AI (fast path mirrors smart path)
+  if (!checkCircuit("zai")) {
+    logger.warn({ module: "llm-provider", provider: "zai", path: "fast" }, "Z.AI circuit open — skipping");
+  } else {
+    try {
+      const provider = new ZAIProvider();
+      if (provider.isAvailable()) {
+        const result = await provider.fast(opts);
+        recordSuccess("zai");
+        logger.info({ module: "llm-provider", provider: "zai", path: "fast" }, "Cross-provider fast fallback succeeded via Z.AI");
+        return { ...result, provider: result.provider as unknown as LLMProvider };
+      }
+    } catch (err) {
+      recordFailure("zai");
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn({ module: "llm-provider", provider: "zai", path: "fast", err: msg.slice(0, 120) }, "Cross-provider fast fallback failed");
+      triedProviders.push("zai");
+    }
+  }
 
   if (env("OPENAI_API_KEY")) {
     if (!checkCircuit("openai")) {
@@ -822,6 +876,8 @@ export function getProviderDisplayInfo(provider: string): ProviderDisplayInfo {
   switch (provider) {
     case "nvidia":
       return { provider, displayName: "NVIDIA", region: "US" };
+    case "zai":
+      return { provider, displayName: "Z.AI", region: "sandbox" };
     case "openai":
       return { provider, displayName: "OpenAI", region: "US" };
     case "anthropic":

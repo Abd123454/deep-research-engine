@@ -33,11 +33,16 @@ function chunkText(text: string): string[] {
 // Mean-pool multiple chunk embeddings into a single vector.
 function meanPool(vectors: number[][]): number[] {
   if (vectors.length === 0) return [];
-  if (vectors.length === 1) return vectors[0]!;
-  const dim = vectors[0]!.length;
+  const first = vectors[0];
+  if (!first) return [];
+  if (vectors.length === 1) return first;
+  const dim = first.length;
   const result = new Array(dim).fill(0);
   for (const vec of vectors) {
-    for (let i = 0; i < dim; i++) result[i] += vec[i]!;
+    for (let i = 0; i < dim; i++) {
+      const v = vec[i];
+      if (typeof v === "number") result[i] += v;
+    }
   }
   for (let i = 0; i < dim; i++) result[i] /= vectors.length;
   return result;
@@ -221,9 +226,11 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < a.length; i++) {
-    dotProduct += a[i]! * b[i]!;
-    normA += a[i]! * a[i]!;
-    normB += b[i]! * b[i]!;
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    dotProduct += av * bv;
+    normA += av * av;
+    normB += bv * bv;
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   return denom === 0 ? 0 : dotProduct / denom;

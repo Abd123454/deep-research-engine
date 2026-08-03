@@ -44,7 +44,14 @@ export type SearchDepth = "quick" | "standard" | "deep" | "advanced";
 
 export type RetrieverType = "duckduckgo";
 
-export type LLMProvider = "nvidia";
+// LLMProvider — the active backend selected by the user/operator.
+//   - "nvidia" — default; NVIDIA NIM (free key from build.nvidia.com)
+//   - "zai"    — Z.AI in-process SDK (auto-available in the Z.AI sandbox;
+//                no key required). Treated as a fallback by llm-provider.ts
+//                when NVIDIA_API_KEY is not set.
+// The runtime value is stored on ResearchConfig.llmProvider and surfaced in
+// the chat SSE meta event so users can see which backend served a request.
+export type LLMProvider = "nvidia" | "zai";
 
 export interface ResearchConfig {
   query: string;
