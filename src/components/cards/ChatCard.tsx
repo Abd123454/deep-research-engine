@@ -32,11 +32,16 @@ import {
 } from "@/lib/artifact-detector";
 import type { CitationSource } from "@/components/CitationHoverCard";
 // FC-3: extracted sub-components (pure presentational).
-import { useChatMarkdown, AssistantMessage, StreamingMessage } from "./chat";
+import { useChatMarkdown, AssistantMessage, StreamingMessage, UserMessage } from "./chat";
 
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
+  // P-UX: per-message token count (shown subtly under assistant messages).
+  // Populated when the SSE `done` event arrives with tokensUsed.
+  tokensUsed?: number;
+  // P-UX: the model that produced this response (for transparency).
+  model?: string;
 }
 
 /** Provider attribution shown next to the "Quaesitor" label. */
@@ -115,6 +120,10 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
   // arriving faster. This keeps the main thread responsive on long
   // responses (the regex search is O(n) on the last 500 chars).
   const lastStreamCheckRef = React.useRef(0);
+  // P-UX: track the last response's token count + model for per-message
+  // transparency. Set in the SSE `done` handler, read when we push the
+  // completed assistant message into the messages array.
+  const lastResponseMetaRef = React.useRef<{ tokensUsed?: number; model?: string }>({});
 
   React.useEffect(() => {
     if (scrollRef.current) {
@@ -424,6 +433,7 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
               if (data.token) { fullResponse += data.token; setStreamingResponse((r) => r + data.token); }
               if (data.done && data.conversationId) setConversationId(data.conversationId);
               if (data.done && data.tokensUsed) setTokens((t) => t + (data.tokensUsed ?? 0));
+              if (data.done) lastResponseMetaRef.current = { tokensUsed: data.tokensUsed, model: data.model };
               if (data.done) {
                 // Update carbon footprint for this follow-up response.
                 setLastCarbon(
@@ -449,13 +459,13 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
           }
         }
       }
-      setMessages((prev) => [...prev, { role: "assistant", content: fullResponse || "(empty)" }]);
+      setMessages((prev) => [...prev, { role: "assistant", content: fullResponse || "(empty)", ...lastResponseMetaRef.current }]);
       setStreamingResponse("");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         // User clicked stop — use whatever was streamed so far
         if (fullResponse) {
-          setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
+          setMessages((prev) => [...prev, { role: "assistant", content: fullResponse, ...lastResponseMetaRef.current }]);
         }
         setStreamingResponse("");
       } else {
@@ -479,6 +489,97 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
       setCopiedIndex(index);
       setTimeout(() => setCopiedIndex(null), 2000);
     });
+  }
+
+  // P-CHAT: Edit + Resend — truncates messages after `index`, replaces
+  // the user message at `index` with `newText`, and re-sends. This is
+  // the ChatGPT/Claude "edit your message" pattern.
+  async function handleEditAndResend(index: number, newText: string) {
+    if (streaming) return;
+    // Truncate everything after the edited user message (drop the old
+    // assistant response + any subsequent turns).
+    const truncated = messages.slice(0, index + 1);
+    // Replace the user message content with the edited text.
+    truncated[index] = { role: "user", content: newText };
+    setMessages(truncated);
+    setStreaming(true);
+    setStreamingResponse("");
+    setError("");
+    setProviderInfo(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let fullResponse = "";
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: newText, conversationId }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || `HTTP ${res.status}`);
+        setStreaming(false);
+        return;
+      }
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      if (reader) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            try {
+              const data = JSON.parse(line.slice(6)) as {
+                type?: string; token?: string; done?: boolean;
+                tokensUsed?: number; provider?: string;
+                providerDisplayName?: string; region?: string; model?: string;
+              };
+              if (data.type === "meta" && data.provider) {
+                setProviderInfo({
+                  provider: data.provider,
+                  displayName: data.providerDisplayName || data.provider,
+                  region: data.region || "unknown",
+                  model: data.model || "unknown",
+                });
+              }
+              if (data.token) {
+                fullResponse += data.token;
+                setStreamingResponse((r) => r + (data.token ?? ""));
+              }
+              if (data.done && data.tokensUsed) setTokens((t) => t + (data.tokensUsed ?? 0));
+              if (data.done) lastResponseMetaRef.current = { tokensUsed: data.tokensUsed, model: data.model };
+              if (data.done && data.provider) {
+                setProviderInfo({
+                  provider: data.provider,
+                  displayName: data.providerDisplayName || data.provider,
+                  region: data.region || "unknown",
+                  model: data.model || "unknown",
+                });
+              }
+            } catch {
+              // skip malformed SSE line
+            }
+          }
+        }
+      }
+      setMessages((prev) => [...prev, { role: "assistant", content: fullResponse, ...lastResponseMetaRef.current }]);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        if (fullResponse) setMessages((prev) => [...prev, { role: "assistant", content: fullResponse, ...lastResponseMetaRef.current }]);
+      } else {
+        setError(err instanceof Error ? err.message : "Edit & resend failed");
+      }
+    } finally {
+      setStreaming(false);
+      setStreamingResponse("");
+      abortRef.current = null;
+    }
   }
 
   // P-CHAT: Regenerate — re-runs the model on the last user message,
@@ -545,6 +646,7 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
                 setStreamingResponse((r) => r + (data.token ?? ""));
               }
               if (data.done && data.tokensUsed) setTokens((t) => t + (data.tokensUsed ?? 0));
+              if (data.done) lastResponseMetaRef.current = { tokensUsed: data.tokensUsed, model: data.model };
               if (data.done && data.provider) {
                 setProviderInfo({
                   provider: data.provider,
@@ -559,10 +661,10 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
           }
         }
       }
-      setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
+      setMessages((prev) => [...prev, { role: "assistant", content: fullResponse, ...lastResponseMetaRef.current }]);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        if (fullResponse) setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
+        if (fullResponse) setMessages((prev) => [...prev, { role: "assistant", content: fullResponse, ...lastResponseMetaRef.current }]);
       } else {
         setError(err instanceof Error ? err.message : "Regenerate failed");
       }
@@ -617,12 +719,13 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
           for (const line of lines) {
             if (!line.startsWith("data: ")) continue;
             try {
-              const data = JSON.parse(line.slice(6)) as { token?: string; done?: boolean; tokensUsed?: number };
+              const data = JSON.parse(line.slice(6)) as { token?: string; done?: boolean; tokensUsed?: number; model?: string };
               if (data.token) {
                 continuation += data.token;
                 setStreamingResponse((r) => r + (data.token ?? ""));
               }
               if (data.done && data.tokensUsed) setTokens((t) => t + (data.tokensUsed ?? 0));
+              if (data.done) lastResponseMetaRef.current = { tokensUsed: data.tokensUsed, model: data.model };
             } catch {
               // skip
             }
@@ -681,11 +784,15 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
       <div ref={scrollRef} className="space-y-6">
         {messages.map((msg, i) => (
           msg.role === "user" ? (
-            <div key={i} className="flex flex-col items-end gap-1">
-              <div className="max-w-[75%] rounded-3xl rounded-br-md bg-[#e8e0d0] dark:bg-[#322e28] px-4 py-2.5 break-words whitespace-pre-wrap font-body text-[16px] leading-[1.5] text-[#2a2620] dark:text-[#e8e3d8]">
-                {msg.content}
-              </div>
-            </div>
+            // P-CHAT: UserMessage component with edit + resend support.
+            <UserMessage
+              key={i}
+              content={msg.content}
+              index={i}
+              isLatest={i === messages.length - 1}
+              streaming={streaming}
+              onEditAndResend={handleEditAndResend}
+            />
           ) : (
             <AssistantMessage
               key={i}
@@ -701,6 +808,8 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
               onRegenerate={regenerateLast}
               onContinue={continueGeneration}
               busy={streaming}
+              tokensUsed={msg.tokensUsed}
+              model={msg.model}
             />
           )
         ))}

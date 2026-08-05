@@ -125,13 +125,64 @@ const LoadedSession = React.memo(function LoadedSession({
   );
 });
 
-// ---------- Suggestion examples ----------
-const EXAMPLES = [
-  { icon: Lightbulb, text: "What are the latest breakthroughs in solid-state battery technology?" },
-  { icon: FileSearch, text: "Compare RISC-V and ARM processors." },
-  { icon: Brain, text: "What is the current state of quantum error correction?" },
-  { icon: Layers, text: "How do large language model agents work?" },
-];
+// ---------- Suggestion examples (P-UX: daily-rotating prompts) ----------
+//
+// ChatGPT rotates its empty-state prompts daily — it makes the app feel
+// alive and context-aware. We do the same: a larger pool of prompts,
+// picked 4 at a time seeded by today's date, with day-of-week theming
+// (Mondays = planning, Fridays = reflection, weekends = exploration).
+
+const PROMPT_POOL = {
+  weekday: [
+    { icon: Lightbulb, text: "Plan my week — what should I focus on based on recent chats?" },
+    { icon: FileSearch, text: "Summarize the key things I've been working on lately." },
+    { icon: Brain, text: "What are the latest breakthroughs in solid-state battery technology?" },
+    { icon: Layers, text: "Compare RISC-V and ARM processors for embedded use." },
+    { icon: Lightbulb, text: "Help me draft a project status update for my team." },
+    { icon: FileSearch, text: "What's new in Next.js 16 that I should know about?" },
+    { icon: Brain, text: "Explain transformer attention like I'm a senior dev new to ML." },
+    { icon: Layers, text: "Review the trade-offs between Postgres and SQLite for a solo SaaS." },
+  ],
+  friday: [
+    { icon: Lightbulb, text: "What did I accomplish this week? Summarize my recent conversations." },
+    { icon: FileSearch, text: "What's still pending? What should I carry into next week?" },
+    { icon: Brain, text: "Reflect on what I learned this week — extract the key insights." },
+    { icon: Layers, text: "Plan a relaxing weekend project idea based on my interests." },
+  ],
+  weekend: [
+    { icon: Lightbulb, text: "I have free time — suggest a fascinating rabbit hole to explore." },
+    { icon: FileSearch, text: "What's an interesting topic I haven't asked about yet?" },
+    { icon: Brain, text: "Explain a concept I've always been curious about but never studied." },
+    { icon: Layers, text: "Help me start a new side project — brainstorm ideas." },
+  ],
+} as const;
+
+// Deterministic pick: same 4 prompts for the whole day, changes at midnight.
+function getDailyPrompts(): { icon: typeof Lightbulb; text: string }[] {
+  const now = new Date();
+  const day = now.getDay(); // 0=Sun, 5=Fri, 6=Sat
+  const pool =
+    day === 5
+      ? PROMPT_POOL.friday
+      : day === 0 || day === 6
+        ? PROMPT_POOL.weekend
+        : PROMPT_POOL.weekday;
+  // Seed from today's date string so the pick is stable for the day.
+  const seed = now.toDateString().split("").reduce((a, c) => a + c.charCodeAt(0), 0);
+  const start = seed % pool.length;
+  // Pick 4 consecutive (wrapping) prompts from the pool.
+  const picked = [
+    pool[start % pool.length],
+    pool[(start + 1) % pool.length],
+    pool[(start + 2) % pool.length],
+    pool[(start + 3) % pool.length],
+  ];
+  return picked as unknown as { icon: typeof Lightbulb; text: string }[];
+}
+
+// Compute once at module load (stable for the session — a refresh within
+// the same day shows the same prompts, which matches ChatGPT's behavior).
+const EXAMPLES = getDailyPrompts();
 
 // ---------- Conversation list shape (from /api/chat/conversations) ----------
 // The route returns rows from the `conversations` table; the `type` field

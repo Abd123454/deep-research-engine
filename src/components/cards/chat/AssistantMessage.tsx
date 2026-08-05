@@ -50,6 +50,10 @@ export interface AssistantMessageProps {
   onContinue?: () => void;
   /** Whether a regenerate/continue operation is in progress (disables buttons). */
   busy?: boolean;
+  /** P-UX: per-message token count (shown subtly under the message). */
+  tokensUsed?: number;
+  /** P-UX: the model that produced this response (shown for transparency). */
+  model?: string;
 }
 
 export const AssistantMessage = React.memo(function AssistantMessage({
@@ -65,6 +69,8 @@ export const AssistantMessage = React.memo(function AssistantMessage({
   onRegenerate,
   onContinue,
   busy,
+  tokensUsed,
+  model,
 }: AssistantMessageProps) {
   return (
     <div className="group/msg max-w-full mb-6">
@@ -132,6 +138,16 @@ export const AssistantMessage = React.memo(function AssistantMessage({
           messageId={`${conversationId || "init"}-${index}`}
           conversationId={conversationId}
         />
+      )}
+      {/* P-UX: per-message token + model transparency. Shown subtly (muted,
+          small font) under every completed assistant message. Matches
+          ChatGPT's "gpt-4 · 1,247 tokens" pattern. */}
+      {!streaming && (tokensUsed || model) && (
+        <div className="mt-1 font-ui text-[10px] text-[#6b6358]/60 dark:text-[#9a9080]/60">
+          {model && <span>{model}</span>}
+          {model && tokensUsed && <span> · </span>}
+          {tokensUsed && <span>{tokensUsed.toLocaleString()} tokens</span>}
+        </div>
       )}
     </div>
   );

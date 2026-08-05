@@ -9,3 +9,5 @@ export { AssistantMessage } from "./AssistantMessage";
 export type { AssistantMessageProps } from "./AssistantMessage";
 export { StreamingMessage } from "./StreamingMessage";
 export type { StreamingMessageProps } from "./StreamingMessage";
+export { UserMessage } from "./UserMessage";
+export type { UserMessageProps } from "./UserMessage";
