@@ -225,12 +225,27 @@ export async function runSwarm(
   // free-tier rate limit (3 concurrent). Cap at 3 to respect provider
   // limits; workers run sequentially in groups of 3.
   //
+  // P-ZAI: when the Z.AI in-process SDK is the active provider (no
+  // NVIDIA/OpenAI/Anthropic key set), reduce concurrency to 1 to avoid
+  // 429 rate-limit errors. The Z.AI SDK has a stricter rate limit than
+  // NVIDIA NIM and chokes on parallel requests.
+  //
   // We use `runWithConcurrency` (Promise.all semantics under the hood)
   // instead of `Promise.allSettled` because the mapper already wraps
   // its body in try/catch — it never rejects, so allSettled's
   // rejection-tolerance is unnecessary. The returned shape matches
   // the previous `r.value` for fulfilled results.
   assertNotCancelled("workers");
+  const hasExternalProvider =
+    !!process.env.NVIDIA_API_KEY ||
+    !!process.env.OPENAI_API_KEY ||
+    !!process.env.ANTHROPIC_API_KEY ||
+    !!process.env.OLLAMA_URL;
+  const zaiDisabled =
+    process.env.ZAI_DISABLED === "1" || process.env.ZAI_DISABLED === "true";
+  const isTestEnv = process.env.NODE_ENV === "test";
+  const usingZai = !hasExternalProvider && !zaiDisabled && !isTestEnv;
+  const swarmConcurrency = usingZai ? 1 : 3;
   const workerResults = await runWithConcurrency(
     subtasks,
     async (subtask) => {
@@ -264,7 +279,7 @@ export async function runSwarm(
         };
       }
     },
-    3,
+    swarmConcurrency,
   );
 
   // Collect results (including failures, which become error notes).

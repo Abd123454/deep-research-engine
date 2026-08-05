@@ -54,11 +54,13 @@ export async function POST(req: NextRequest) {
   const message = sanitizeInput(injectionCheck.sanitized);
 
   // Explicit LLM provider check — return 503 BEFORE starting the stream.
+  // P-ZAI: include Z.AI in-process SDK as a valid provider.
   const hasNvidia = !!process.env.NVIDIA_API_KEY;
   const hasOpenai = !!process.env.OPENAI_API_KEY;
   const hasAnthropic = !!process.env.ANTHROPIC_API_KEY;
   const hasOllama = !!process.env.OLLAMA_URL;
-  if (!hasNvidia && !hasOpenai && !hasAnthropic && !hasOllama) {
+  const hasZai = process.env.ZAI_DISABLED !== "1" && process.env.ZAI_DISABLED !== "true";
+  if (!hasNvidia && !hasOpenai && !hasAnthropic && !hasOllama && !hasZai) {
     return Response.json(
       { ok: false, error: "No LLM provider configured. Set NVIDIA_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_URL." },
       { status: 503 }

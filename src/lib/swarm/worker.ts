@@ -194,7 +194,29 @@ export async function runWorker(
 
   // ReAct loop: think → maybe call tools (in parallel) → feed results → continue.
   let fullResponse = "";
-  for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
+  // P-ZAI: when the Z.AI in-process SDK is the only provider, reduce
+  // the iteration budget and add a delay between iterations. Z.AI has
+  // a stricter rate limit than NVIDIA NIM (429 after ~5 rapid calls),
+  // so 15 iterations × multiple workers would blow the limit. 5
+  // iterations × 1.5s delay keeps us safely under the cap.
+  //
+  // Skip the delay in test runs (NODE_ENV=test) so tests don't time out.
+  const hasExternalProvider =
+    !!process.env.NVIDIA_API_KEY ||
+    !!process.env.OPENAI_API_KEY ||
+    !!process.env.ANTHROPIC_API_KEY ||
+    !!process.env.OLLAMA_URL;
+  const zaiDisabled =
+    process.env.ZAI_DISABLED === "1" || process.env.ZAI_DISABLED === "true";
+  const isTestEnv = process.env.NODE_ENV === "test";
+  const usingZai = !hasExternalProvider && !zaiDisabled && !isTestEnv;
+  const maxIters = usingZai ? 5 : MAX_TOOL_ITERATIONS;
+  const iterDelay = usingZai ? 1500 : 0;
+  for (let iter = 0; iter < maxIters; iter++) {
+    // P-ZAI: delay between ReAct iterations to avoid 429 rate limits.
+    if (iter > 0 && iterDelay > 0) {
+      await new Promise((r) => setTimeout(r, iterDelay));
+    }
     const result = await llm.smart({
       messages,
       maxTokens: 1500,

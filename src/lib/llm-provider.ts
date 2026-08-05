@@ -465,6 +465,16 @@ async function nvidiaCompleteWithFallback(
   const tried: string[] = [];
   let tokensEmitted = false;
 
+  // P-ZAI: if NVIDIA_API_KEY is not set, skip the entire NVIDIA model
+  // loop and go straight to cross-provider fallback (which tries ZAI
+  // first). This avoids 6 wasted NVIDIA auth-failure calls on every
+  // request when the user is running on the Z.AI sandbox without a
+  // NVIDIA key.
+  if (!env("NVIDIA_API_KEY")) {
+    lastErr = new Error("NVIDIA_API_KEY is not set — skipping NVIDIA, using cross-provider fallback.");
+    return await crossProviderFallback(opts, lastErr);
+  }
+
   // Circuit breaker: if NVIDIA has failed CIRCUIT_THRESHOLD times in a row
   // (across separate nvidiaCompleteWithFallback calls, NOT per-model),
   // skip the entire NVIDIA model loop and fall through to cross-provider
@@ -683,6 +693,14 @@ async function crossProviderFallback(
 async function nvidiaFast(
   opts: LLMCompletionOptions
 ): Promise<LLMCompletionResult> {
+  // P-ZAI: if NVIDIA_API_KEY is not set, skip NVIDIA entirely and go
+  // straight to cross-provider fallback (Z.AI first). Same rationale as
+  // the smart-path shortcut above.
+  if (!env("NVIDIA_API_KEY")) {
+    const err = new Error("NVIDIA_API_KEY is not set — using cross-provider fast fallback.");
+    return await crossProviderFastFallback(opts, err);
+  }
+
   // Circuit breaker: skip NVIDIA entirely if the circuit is open.
   if (!checkCircuit("nvidia")) {
     const circuitErr = new Error(

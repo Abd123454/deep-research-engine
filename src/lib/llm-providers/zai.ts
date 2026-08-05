@@ -90,8 +90,14 @@ function loadZAISdk(): Promise<ZAIClient> {
       "/home/z/.bun/install/global/node_modules/z-ai-web-dev-sdk",
       "/home/z/.npm-global/lib/node_modules/z-ai-web-dev-sdk",
     ];
-    // eslint-disable-next-line @typescript-eslint/no-implied-eval
-    const dynamicRequire = eval("require") as NodeRequire;
+    // P-FIX: use createRequire from 'module' instead of eval('require').
+    // The eval trick worked in webpack but Turbopack (Next.js 16) doesn't
+    // expose `require` in module scope — it throws "require is not defined".
+    // createRequire is the canonical Node.js API for dynamic requires from
+    // an ESM context.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { createRequire } = require("module");
+    const dynamicRequire = createRequire(import.meta.url ?? "file:///sandbox/");
     let mod: { default?: { create: () => Promise<ZAIClient> } } | null = null;
     let lastErr: unknown = null;
     for (const path of candidates) {
@@ -145,7 +151,7 @@ function isRetryable(msg: string): boolean {
   );
 }
 
-async function withRetry<T>(fn: () => Promise<T>, retries = 1): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, retries = 4): Promise<T> {
   let lastErr: unknown;
   for (let i = 0; i <= retries; i++) {
     try {
@@ -154,7 +160,13 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 1): Promise<T> {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       if (i < retries && isRetryable(msg)) {
-        await sleep(800);
+        // Exponential backoff: 3s, 6s, 12s, 24s, 48s. The Z.AI SDK has
+        // a much stricter rate limit than NVIDIA NIM and returns 429
+        // after ~5 rapid calls. The swarm makes many sequential calls
+        // (planning + workers + synthesis), so we need aggressive
+        // backoff to stay under the limit.
+        const delay = 3000 * Math.pow(2, i);
+        await sleep(delay);
         continue;
       }
       break;
