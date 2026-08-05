@@ -157,7 +157,7 @@ export function getLLMProvider(): LLMProvider {
 export function getSmartModels(): string[] {
   return envList(
     "SMART_LLM_MODELS",
-    "meta/llama-3.1-70b-instruct,mistralai/mistral-nemotron,mistralai/mistral-small-4-119b-2603,minimaxai/minimax-m3,deepseek-ai/deepseek-v4-pro,mistralai/mistral-large-3-675b-instruct-2512"
+    "meta/llama-3.1-70b-instruct,meta/llama-3.3-70b-instruct,nvidia/llama-3.3-nemotron-super-49b-v1,mistralai/mistral-nemotron,deepseek-ai/deepseek-v4-pro,minimaxai/minimax-m3"
   );
 }
 

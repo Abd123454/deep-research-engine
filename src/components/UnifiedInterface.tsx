@@ -69,11 +69,10 @@ const MemoryDrawerLazy = React.lazy(() =>
   import("@/components/memory/MemoryPanel").then((m) => ({ default: m.MemoryPanel }))
 );
 
-// ReactMarkdown — heavy (~80KB). Loaded only when needed.
-const ReactMarkdown = dynamic(() => import("react-markdown"), {
-  ssr: false,
-  loading: () => <div className="animate-pulse h-4 bg-muted rounded w-3/4" />,
-});
+// ReactMarkdown — static import. The dynamic import caused "removeChild"
+// errors when components unmounted during streaming. The bundle size
+// impact is acceptable (tree-shaking keeps it reasonable).
+import ReactMarkdown from "react-markdown";
 
 import type { SessionType } from "@/lib/session-store";
 

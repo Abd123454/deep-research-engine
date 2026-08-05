@@ -179,5 +179,9 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): 
 // Per-phase timeout budgets. Exported so `runSwarm` (in `swarm.ts`) can
 // use them without duplicating the values, and so tests can assert the
 // expected budget if needed.
-export const WORKER_TIMEOUT_MS = 90_000; // 90s per worker
+// P-TIMEOUT: increased from 90s → 180s. The researcher role calls
+// web_search multiple times (each takes 5-15s) and the 90s budget was
+// too tight — workers were timing out mid-research. 180s gives enough
+// room for 3-5 search → read → extract cycles.
+export const WORKER_TIMEOUT_MS = 180_000; // 180s per worker
 export const SYNTH_TIMEOUT_MS = 120_000; // 120s for synthesis

@@ -13,18 +13,10 @@
 // ChatCard focus on the SSE streaming state machine.
 
 import * as React from "react";
-import dynamic from "next/dynamic";
+import ReactMarkdown from "react-markdown";
 import { motion } from "framer-motion";
 import { Copy, Check, RotateCcw, ArrowDownToLine } from "lucide-react";
 import { FeedbackButtons } from "@/components/FeedbackButtons";
-
-// P-PERF: ReactMarkdown is heavy (~80KB). Load it lazily so the initial
-// chat render doesn't pay the cost — only messages that actually contain
-// markdown formatting need the full parser.
-const ReactMarkdown = dynamic(() => import("react-markdown"), {
-  ssr: false,
-  loading: () => <span className="opacity-50 text-sm">…</span>,
-});
 
 export interface AssistantMessageProps {
   content: string;

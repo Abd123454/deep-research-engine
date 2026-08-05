@@ -14,16 +14,10 @@
 // Pure presentational — no state of its own.
 
 import * as React from "react";
-import dynamic from "next/dynamic";
+import ReactMarkdown from "react-markdown";
 import { motion } from "framer-motion";
 import { PanelRight } from "lucide-react";
 import type { Artifact } from "@/lib/artifact-detector";
-
-// P-PERF: ReactMarkdown is heavy (~80KB). Load it lazily.
-const ReactMarkdown = dynamic(() => import("react-markdown"), {
-  ssr: false,
-  loading: () => <span className="opacity-50 text-sm">…</span>,
-});
 
 export interface StreamingMessageProps {
   /** Partial assistant text accumulated so far (may be empty before first token). */
