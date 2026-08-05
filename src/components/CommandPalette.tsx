@@ -156,6 +156,45 @@ export function CommandPalette({
   // any layout context (sidebar, artifacts panel). SSR-safe: until
   // mounted, we render nothing (the palette is closed during SSR anyway).
   const [portalTarget, setPortalTarget] = React.useState<HTMLElement | null>(null);
+
+  // P-SEARCH: global search state. When the query is >= 3 chars and
+  // doesn't match any command label, we fire a debounced GET /api/search
+  // and render the results above the command list.
+  const [searchResults, setSearchResults] = React.useState<Array<{
+    type: string; id: string; title: string; snippet: string; url: string;
+  }>>([]);
+  const [searchLoading, setSearchLoading] = React.useState(false);
+  const searchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    // Debounced search — 250ms after the user stops typing.
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    if (query.trim().length < 3) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+    setSearchLoading(true);
+    searchTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(query.trim())}`);
+        if (res.ok) {
+          const data = await res.json();
+          setSearchResults(data.results || []);
+        } else {
+          setSearchResults([]);
+        }
+      } catch {
+        setSearchResults([]);
+      } finally {
+        setSearchLoading(false);
+      }
+    }, 250);
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    };
+  }, [query]);
+
   React.useEffect(() => {
     if (typeof document !== "undefined") {
       setPortalTarget(document.body);
@@ -499,7 +538,7 @@ export function CommandPalette({
               aria-label="Available commands"
               className="max-h-[60vh] overflow-y-auto p-2"
             >
-              {flatVisible.length === 0 ? (
+              {flatVisible.length === 0 && searchResults.length === 0 && !searchLoading ? (
                 <div className="px-3 py-8 text-center">
                   <p className="font-ui text-sm text-[#6b6358] dark:text-[#9a9080]">
                     No commands match{" "}
@@ -507,7 +546,51 @@ export function CommandPalette({
                   </p>
                 </div>
               ) : (
-                grouped.map((group) => (
+                <>
+              {/* P-SEARCH: global search results — shown above the
+                  command list when the query is >= 3 chars. */}
+              {searchResults.length > 0 && (
+                <div className="mb-1">
+                  <div className="px-3 pt-2 pb-1 font-ui text-[10px] font-semibold uppercase tracking-wider text-[#6b6358] dark:text-[#9a9080]">
+                    Search Results ({searchResults.length})
+                  </div>
+                  {searchResults.slice(0, 8).map((result) => (
+                    <a
+                      key={`${result.type}-${result.id}`}
+                      href={result.url}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        // Navigate by fetching the session — for now,
+                        // just close the palette. The parent will handle
+                        // deep-linking when we wire session loading.
+                        onClose();
+                      }}
+                      className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left hover:bg-[#2a2620]/5 dark:hover:bg-[#e8e3d8]/5 transition-colors"
+                    >
+                      <Search className="h-4 w-4 shrink-0 text-[#6b6358] dark:text-[#9a9080]" aria-hidden="true" />
+                      <span className="flex-1 min-w-0">
+                        <span className="block truncate font-body text-[14px] text-[#2a2620] dark:text-[#e8e3d8]">
+                          {result.title}
+                        </span>
+                        <span className="block truncate font-ui text-[11px] text-[#6b6358] dark:text-[#9a9080]">
+                          {result.snippet}
+                        </span>
+                      </span>
+                      <span className="font-ui text-[10px] uppercase tracking-wide text-[#8b6f47] dark:text-[#b8946a]">
+                        {result.type}
+                      </span>
+                    </a>
+                  ))}
+                </div>
+              )}
+              {searchLoading && (
+                <div className="px-3 py-2 text-center">
+                  <p className="font-ui text-xs text-[#6b6358] dark:text-[#9a9080] animate-pulse">
+                    Searching…
+                  </p>
+                </div>
+              )}
+              {grouped.map((group) => (
                   <div key={group.category} className="mb-1 last:mb-0">
                     {/* Category label — small caps, muted. */}
                     <div className="px-3 pt-2 pb-1 font-ui text-[10px] font-semibold uppercase tracking-wider text-[#6b6358] dark:text-[#9a9080]">
@@ -563,6 +646,8 @@ export function CommandPalette({
                     })}
                   </div>
                 ))
+                }
+                </>
               )}
             </div>
 

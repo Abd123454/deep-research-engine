@@ -7,16 +7,23 @@
 //   1. streamingResponse non-empty → live markdown render with a fade-in
 //      motion span + a blinking cursor + an optional "Artifact detected"
 //      button when detectArtifactStream has fired.
-//   2. streamingResponse empty → skeleton placeholder (3 pulsing bars)
-//      shown before the first token arrives.
+//   2. streamingResponse empty → typing indicator (3 pulsing dots in a
+//      bubble) shown before the first token arrives. This is the
+//      ChatGPT/Claude pattern — feels more "alive" than skeleton bars.
 //
 // Pure presentational — no state of its own.
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { motion } from "framer-motion";
 import { PanelRight } from "lucide-react";
-import ReactMarkdown from "react-markdown";
 import type { Artifact } from "@/lib/artifact-detector";
+
+// P-PERF: ReactMarkdown is heavy (~80KB). Load it lazily.
+const ReactMarkdown = dynamic(() => import("react-markdown"), {
+  ssr: false,
+  loading: () => <span className="opacity-50 text-sm">…</span>,
+});
 
 export interface StreamingMessageProps {
   /** Partial assistant text accumulated so far (may be empty before first token). */
@@ -38,11 +45,12 @@ export const StreamingMessage = React.memo(function StreamingMessage({
   streamArtifact,
   onArtifact,
 }: StreamingMessageProps) {
-  // State 2: no tokens yet — show skeleton.
+  // State 2: no tokens yet — show typing dots (the ChatGPT/Claude pattern).
+  // Three pulsing dots in an assistant bubble, with staggered animation
+  // delays so they "wave" rather than pulse in unison.
   if (!streamingResponse) {
     return (
       <div className="mb-6">
-        {/* Even before the first token, show the provider attribution if the meta event has arrived. */}
         {providerSubtitle && (
           <div className="flex items-center gap-2 mb-1.5">
             <span className="font-ui text-xs font-medium text-[#6b6358] dark:text-[#9a9080]">Quaesitor</span>
@@ -54,10 +62,23 @@ export const StreamingMessage = React.memo(function StreamingMessage({
             </span>
           </div>
         )}
-        <div className={`space-y-2 animate-pulse ${providerSubtitle ? "" : "mt-0"}`}>
-          <div className="h-4 bg-[#d9d4c7] dark:bg-[#322e28] rounded w-3/4" />
-          <div className="h-4 bg-[#d9d4c7] dark:bg-[#322e28] rounded w-full" />
-          <div className="h-4 bg-[#d9d4c7] dark:bg-[#322e28] rounded w-5/6" />
+        {/* P-UX: Typing indicator — 3 dots with staggered pulse.
+            The dots animate opacity 0.3 → 1 → 0.3 with a 0.15s delay
+            between each, creating a "thinking" wave. */}
+        <div className="flex items-center gap-1 px-1 py-2">
+          {[0, 1, 2].map((i) => (
+            <motion.span
+              key={i}
+              className="size-2 rounded-full bg-[#6b6358] dark:bg-[#9a9080]"
+              animate={{ opacity: [0.3, 1, 0.3], scale: [0.85, 1, 0.85] }}
+              transition={{
+                duration: 1.2,
+                repeat: Infinity,
+                delay: i * 0.15,
+                ease: "easeInOut",
+              }}
+            />
+          ))}
         </div>
       </div>
     );
@@ -78,10 +99,6 @@ export const StreamingMessage = React.memo(function StreamingMessage({
         )}
       </div>
       <div className="prose prose-quaesitor font-body break-words text-[#2a2620] dark:text-[#e8e3d8] max-w-none">
-        {/* P0-24: Streaming token animation. Wraps the streaming block in
-            a motion.span that fades opacity from 0.6 → 1 on mount. The
-            duration is short (80ms) and the prop stays opacity:1 so
-            there's no visible flicker — just a gentle "settling" feel. */}
         <motion.span
           initial={{ opacity: 0.6 }}
           animate={{ opacity: 1 }}
@@ -91,16 +108,12 @@ export const StreamingMessage = React.memo(function StreamingMessage({
         </motion.span>
         <span className="inline-block h-4 w-1.5 bg-[#8b4513] animate-pulse ml-0.5" />
       </div>
-      {/* Streaming artifact affordance: while detectArtifactStream has
-          fired (an opening marker is in the buffer), show a small button.
-          Clicking calls onArtifact with the PARTIAL artifact so the
-          parent can open the ArtifactsPanel and render a live preview. */}
       {streamArtifact && (
         <div className="mt-2">
           <button
             type="button"
             onClick={() => onArtifact?.(streamArtifact, true)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#8b4513]/30 dark:border-[#b5673a]/30 bg-[#8b4513]/5 dark:bg-[#b5673a]/10 px-2 py-1 font-ui text-[11px] font-medium text-[#8b4513] dark:text-[#b5673a] hover:border-[#8b4513]/50 dark:hover:border-[#b5673a]/50 hover:bg-[#8b4513]/10 dark:hover:bg-[#b5673a]/15 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#8b4513]/30 dark:border-[#b5673a]/30 bg-[#8b4513]/5 dark:bg-[#b5673a]/10 px-2 py-1 font-ui text-[11px] font-medium text-[#8b4513] dark:text-[#b5673a] hover:border-[#8b4513]/50 dark:hover:border-[#b5673a]/50 hover:bg-[#8b4513]/10 dark:hover:bg-[#b5673a]/15 transition-colors active:scale-[0.97]"
             aria-label={`Open ${streamArtifact.type} artifact in side panel`}
             title={`Open ${streamArtifact.type} artifact in side panel (partial — full content will arrive when streaming completes)`}
           >

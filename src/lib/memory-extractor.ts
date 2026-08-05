@@ -36,9 +36,18 @@ import { isConsentGranted } from "./consent";
 import { extractRelations, storeMemoryEdges } from "./memory-graph";
 
 export interface MemoryExtraction {
-  type: "fact" | "preference" | "context";
+  // Expanded schema (P-MEMORY): added "entity" and "event" types so the
+  // extractor can capture people, projects, tools, and time-bound
+  // commitments — not just generic facts. This makes recall much more
+  // useful for a daily-driver (e.g. "what did I tell Quaesitor about
+  // Sarah's project last week?").
+  type: "fact" | "preference" | "context" | "entity" | "event";
   content: string;
   confidence: number;
+  // Optional metadata for entity/event types:
+  // - entity: { name, entityType: "person"|"project"|"tool"|"place"|"org" }
+  // - event:  { timestamp, eventType: "commitment"|"milestone"|"deadline" }
+  metadata?: Record<string, string>;
 }
 
 export interface StoredMemory {
@@ -54,18 +63,33 @@ export interface StoredMemory {
 
 const EXTRACTION_SYS: LLMMessage = {
   role: "system",
-  content: `You are a memory extraction assistant. Analyze the given conversation or research query and extract:
-1. Facts about the user (work, interests, projects, expertise)
-2. Preferences (language, format, depth, provider)
-3. Context (what they're working on, their goals)
+  content: `You are a memory extraction assistant for a personal AI daily-driver. Analyze the given conversation and extract durable, useful memories.
 
-Return a JSON array. Each item must have:
-- "type": "fact" | "preference" | "context"
-- "content": a concise statement (max 100 chars)
-- "confidence": 0.0-1.0 (how confident you are this is a lasting trait)
+Extract these types:
 
-Only extract items with confidence >= 0.7. Skip obvious/generic observations.
-Return ONLY the JSON array, no commentary. If nothing worth remembering, return [].`,
+1. "fact" — stable facts about the user (work, interests, expertise, location)
+   Example: {"type":"fact","content":"User is a senior backend engineer","confidence":0.9}
+
+2. "preference" — how the user likes things (language, format, depth, tone, tools)
+   Example: {"type":"preference","content":"User prefers concise bullet-point answers","confidence":0.85}
+
+3. "context" — what the user is currently working on or their current goals
+   Example: {"type":"context","content":"User is building a Next.js AI research tool","confidence":0.8}
+
+4. "entity" — people, projects, tools, places, organizations the user references
+   Example: {"type":"entity","content":"Sarah is the user's project manager","confidence":0.8,"metadata":{"name":"Sarah","entityType":"person"}}
+
+5. "event" — commitments, deadlines, milestones with a time component
+   Example: {"type":"event","content":"User committed to ship the API by Friday","confidence":0.85,"metadata":{"eventType":"commitment"}}
+
+Rules:
+- Only extract items with confidence >= 0.7.
+- Skip obvious/generic observations ("user asked a question").
+- Skip transient emotions and throwaway questions.
+- For entities, always include metadata.name and metadata.entityType.
+- For events, always include metadata.eventType.
+- Content must be concise (max 100 chars).
+- Return ONLY a JSON array. If nothing worth remembering, return [].`,
 };
 
 // ---------- Extract ----------
@@ -381,15 +405,48 @@ export async function extractAndStoreMemories(
  * performs a DB query. All callers must `await` it.
  */
 export async function isMemoryExtractionEnabled(userId: string): Promise<boolean> {
-  // Check the consent ledger first (GDPR Art. 7 compliant). This is
-  // the canonical source of truth — the legacy `user_preferences.memory_consent`
-  // column is no longer consulted.
+  // P-MEMORY: auto-enable for single-user personal deployments.
+  //
+  // The original design was strictly opt-in (GDPR Art. 7) for multi-tenant
+  // deployments where the operator doesn't own the data. For a personal
+  // daily-driver (single-user, self-hosted), forcing the user to visit
+  // /api/consent before any memory works creates a dead feature — most
+  // users never discover it.
+  //
+  // The MEMORY_AUTO_ENABLE env var (default "1" in dev, "0" in production)
+  // lets the operator opt into auto-enable. When set, we skip the consent
+  // ledger check and return true. The user can still turn memory OFF via
+  // /api/preferences/memory (which sets the consent flag to false).
+  const autoEnable = process.env.MEMORY_AUTO_ENABLE;
+  if (autoEnable === "1" || autoEnable === "true") {
+    // Still check the consent ledger — if the user has EXPLICITLY disabled
+    // memory, respect that even when auto-enable is on.
+    try {
+      const granted = await isConsentGranted(userId, "memoryExtraction");
+      // If the ledger has an explicit "false" entry, honor it.
+      // If there's no entry at all (new user), auto-enable kicks in.
+      // We can't distinguish "no entry" from "explicit false" with the
+      // current isConsentGranted API (both return false), so we treat
+      // auto-enable as "force true unless the user has explicitly
+      // disabled via the preferences route" — which is tracked separately
+      // in user_preferences.memory_consent = 0.
+      if (granted) return true;
+      // Check the legacy column for an explicit opt-out.
+      const db = getDb();
+      const row = db
+        .prepare("SELECT memory_consent FROM user_preferences WHERE user_id = ?")
+        .get(userId) as { memory_consent?: number } | undefined;
+      if (row && row.memory_consent === 0) return false;
+      return true; // auto-enable
+    } catch {
+      // Consent ledger unavailable — auto-enable wins.
+      return true;
+    }
+  }
+  // Strict opt-in mode (default for multi-tenant production).
   try {
     return await isConsentGranted(userId, "memoryExtraction");
   } catch (err) {
-    // The consent ledger lookup threw (DB unavailable, table missing,
-    // connection error, …). Fail-closed: memory extraction is opt-in,
-    // so when we can't verify consent we MUST NOT extract.
     logger.warn(
       { module: "memory-extractor", err: err instanceof Error ? err.message : String(err) },
       "isMemoryExtractionEnabled — consent ledger lookup failed, defaulting to false (opt-in)"

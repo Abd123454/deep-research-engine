@@ -481,6 +481,187 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
     });
   }
 
+  // P-CHAT: Regenerate — re-runs the model on the last user message,
+  // replacing the current assistant response. The conversation history
+  // (minus the last assistant message) is sent as context.
+  async function regenerateLast() {
+    if (streaming || messages.length < 2) return;
+    // Find the last user message (the one that produced the current
+    // assistant response).
+    const lastUserIdx = messages.map((m) => m.role).lastIndexOf("user");
+    if (lastUserIdx < 0) return;
+    const lastUserMsg = messages[lastUserIdx].content;
+    // Drop the last assistant message and re-send the user message.
+    const trimmed = messages.slice(0, lastUserIdx + 1);
+    setMessages(trimmed);
+    setStreaming(true);
+    setStreamingResponse("");
+    setError("");
+    setProviderInfo(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let fullResponse = "";
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: lastUserMsg, conversationId }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || `HTTP ${res.status}`);
+        setStreaming(false);
+        return;
+      }
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      if (reader) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            try {
+              const data = JSON.parse(line.slice(6)) as {
+                type?: string; token?: string; done?: boolean;
+                tokensUsed?: number; provider?: string;
+                providerDisplayName?: string; region?: string; model?: string;
+              };
+              if (data.type === "meta" && data.provider) {
+                setProviderInfo({
+                  provider: data.provider,
+                  displayName: data.providerDisplayName || data.provider,
+                  region: data.region || "unknown",
+                  model: data.model || "unknown",
+                });
+              }
+              if (data.token) {
+                fullResponse += data.token;
+                setStreamingResponse((r) => r + (data.token ?? ""));
+              }
+              if (data.done && data.tokensUsed) setTokens((t) => t + (data.tokensUsed ?? 0));
+              if (data.done && data.provider) {
+                setProviderInfo({
+                  provider: data.provider,
+                  displayName: data.providerDisplayName || data.provider,
+                  region: data.region || "unknown",
+                  model: data.model || "unknown",
+                });
+              }
+            } catch {
+              // skip malformed SSE line
+            }
+          }
+        }
+      }
+      setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        if (fullResponse) setMessages((prev) => [...prev, { role: "assistant", content: fullResponse }]);
+      } else {
+        setError(err instanceof Error ? err.message : "Regenerate failed");
+      }
+    } finally {
+      setStreaming(false);
+      setStreamingResponse("");
+      abortRef.current = null;
+    }
+  }
+
+  // P-CHAT: Continue — asks the model to keep writing from where it
+  // stopped. Sends a special "continue" instruction appended to the
+  // existing context.
+  async function continueGeneration() {
+    if (streaming || messages.length === 0) return;
+    const lastMsg = messages[messages.length - 1];
+    if (lastMsg.role !== "assistant") return;
+    // Append a user instruction to continue.
+    setStreaming(true);
+    setStreamingResponse("");
+    setError("");
+    setProviderInfo(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let continuation = "";
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Continue your previous response from where you stopped. Do not repeat what you already wrote — just keep going.",
+          conversationId,
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || `HTTP ${res.status}`);
+        setStreaming(false);
+        return;
+      }
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      if (reader) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            try {
+              const data = JSON.parse(line.slice(6)) as { token?: string; done?: boolean; tokensUsed?: number };
+              if (data.token) {
+                continuation += data.token;
+                setStreamingResponse((r) => r + (data.token ?? ""));
+              }
+              if (data.done && data.tokensUsed) setTokens((t) => t + (data.tokensUsed ?? 0));
+            } catch {
+              // skip
+            }
+          }
+        }
+      }
+      // Merge the continuation into the last assistant message.
+      if (continuation) {
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === "assistant") {
+            next[next.length - 1] = { ...last, content: last.content + continuation };
+          }
+          return next;
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        if (continuation) {
+          setMessages((prev) => {
+            const next = [...prev];
+            const last = next[next.length - 1];
+            if (last && last.role === "assistant") {
+              next[next.length - 1] = { ...last, content: last.content + continuation };
+            }
+            return next;
+          });
+        }
+      } else {
+        setError(err instanceof Error ? err.message : "Continue failed");
+      }
+    } finally {
+      setStreaming(false);
+      setStreamingResponse("");
+      abortRef.current = null;
+    }
+  }
+
   const fullConversation = messages.map((m) => `${m.role}: ${m.content}`).join("\n\n");
   void fullConversation;
 
@@ -517,6 +698,9 @@ export const ChatCard = React.memo(function ChatCard({ initialMessage, conversat
               index={i}
               copied={copiedIndex === i}
               onCopy={copyMessage}
+              onRegenerate={regenerateLast}
+              onContinue={continueGeneration}
+              busy={streaming}
             />
           )
         ))}
