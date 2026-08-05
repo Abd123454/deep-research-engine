@@ -44,12 +44,19 @@ function detectInitialLocale(): Locale {
 }
 
 export function LocaleProvider({ children }: { children: ReactNode }) {
-  // Lazy init: detect locale on first render (client-side) to avoid the
-  // setState-in-effect cascading-render lint error.
-  const [locale, setLocaleState] = useState<Locale>(() => {
-    if (typeof window === "undefined") return "en";
-    return detectInitialLocale();
-  });
+  // P-HYDRATION: always start with "en" so SSR HTML matches the first
+  // client render. After mount, detect the real locale from localStorage
+  // / navigator.language and switch if needed. This avoids the
+  // hydration mismatch warning in LanguageToggle (title + badge text
+  // differed between server-rendered "EN" and client-detected "ع").
+  const [locale, setLocaleState] = useState<Locale>("en");
+
+  useEffect(() => {
+    const detected = detectInitialLocale();
+    if (detected !== "en") {
+      setLocaleState(detected);
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
