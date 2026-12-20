@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth, getUserId } from "@/lib/auth";
-import { deleteAutonomyGoal, updateAutonomyGoal } from "@/lib/autonomy-store";
+import { deleteAutonomyGoalAndCancel, updateAutonomyGoal } from "@/lib/autonomy-store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,7 +27,9 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   const authFail = requireAuth(req);
   if (authFail) return authFail;
   const { id } = await params;
-  return deleteAutonomyGoal(getUserId(req), id)
-    ? NextResponse.json({ ok: true, id })
+  const userId = getUserId(req);
+  const result = deleteAutonomyGoalAndCancel(userId, id);
+  return result.deleted
+    ? NextResponse.json({ ok: true, id, cancelledRuns: result.cancelledRuns })
     : NextResponse.json({ ok: false, error: "Goal not found." }, { status: 404 });
 }

@@ -16,9 +16,9 @@ This runtime turns explicit user goals into recurring, source-backed research jo
 ## API
 
 - `GET /api/autonomy/settings` — read per-user autonomy state.
-- `PATCH /api/autonomy/settings` — explicitly enable/disable autonomy and set `maxRunsPerDay` (1–10; default 3).
+- `PATCH /api/autonomy/settings` — explicitly enable/disable autonomy and set `maxRunsPerDay` (1–10; default 3). Disabling cancels queued and in-flight autonomy research jobs through the existing research cancellation path.
 - `GET /api/autonomy/goals` and `POST /api/autonomy/goals` — list or create goals.
-- `PATCH /api/autonomy/goals/:id` and `DELETE /api/autonomy/goals/:id` — update or remove an owned goal.
+- `PATCH /api/autonomy/goals/:id` and `DELETE /api/autonomy/goals/:id` — update or remove an owned goal. Deleting a goal cancels its queued and in-flight run; pausing it prevents future runs while an already-running job can finish.
 - `GET /api/autonomy/runs?limit=30` — inspect recent queued research runs and linked results.
 
 All routes require the repository's configured authentication and scope reads/writes by the resolved user ID.

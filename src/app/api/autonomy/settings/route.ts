@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth, getUserId } from "@/lib/auth";
-import { getAutonomySettings, updateAutonomySettings } from "@/lib/autonomy-store";
+import { cancelAutonomyRuns, getAutonomySettings, updateAutonomySettings } from "@/lib/autonomy-store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,5 +21,8 @@ export async function PATCH(req: NextRequest) {
   if (!parsed.success || Object.keys(parsed.data || {}).length === 0) {
     return NextResponse.json({ ok: false, error: "Provide enabled and/or maxRunsPerDay." }, { status: 400 });
   }
-  return NextResponse.json({ ok: true, settings: updateAutonomySettings(getUserId(req), parsed.data) });
+  const userId = getUserId(req);
+  const settings = updateAutonomySettings(userId, parsed.data);
+  const cancellation = parsed.data.enabled === false ? cancelAutonomyRuns(userId) : { cancelledRuns: 0, jobIds: [] };
+  return NextResponse.json({ ok: true, settings, cancelledRuns: cancellation.cancelledRuns });
 }

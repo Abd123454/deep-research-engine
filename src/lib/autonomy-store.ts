@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { getDb } from "./db";
+import { getJob, requestJobCancellation } from "./research-store";
+import { sanitizeError } from "./sanitize-error";
 
 export type AutonomyGoalStatus = "active" | "paused" | "completed";
 export interface AutonomySettings { userId: string; enabled: boolean; maxRunsPerDay: number; }
@@ -67,6 +69,34 @@ export function deleteAutonomyGoal(userId: string, id: string): boolean {
   return getDb().prepare("DELETE FROM autonomy_goals WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
 }
 
+/** Delete a goal and close any active run in the same transaction. */
+export function deleteAutonomyGoalAndCancel(userId: string, id: string): { deleted: boolean; cancelledRuns: number } {
+  const db = getDb();
+  const result = db.transaction(() => {
+    const goal = db.prepare("SELECT id FROM autonomy_goals WHERE id=? AND user_id=?").get(id, userId);
+    if (!goal) return { deleted: false, cancelledRuns: 0, jobIds: [] as string[] };
+    const rows = db.prepare(`SELECT r.research_job_id FROM autonomy_runs r
+      LEFT JOIN research_jobs j ON j.id=r.research_job_id AND j.user_id=r.user_id
+      WHERE r.user_id=? AND r.goal_id=? AND r.status IN ('queued','running')
+        AND (r.research_job_id IS NULL OR COALESCE(j.status,'') NOT IN ('completed','failed'))`)
+      .all(userId, id) as Array<{ research_job_id?: string | null }>;
+    const cancelledRuns = db.prepare(`UPDATE autonomy_runs SET status='cancelled',error=?,finished_at=?
+      WHERE user_id=? AND goal_id=? AND status IN ('queued','running')
+        AND (research_job_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM research_jobs j WHERE j.id=autonomy_runs.research_job_id
+            AND j.user_id=autonomy_runs.user_id AND j.status IN ('completed','failed')
+        ))`).run("Autonomy goal deleted", new Date().toISOString(), userId, id).changes;
+    db.prepare("DELETE FROM autonomy_goals WHERE id=? AND user_id=?").run(id, userId);
+    return { deleted: true, cancelledRuns, jobIds: rows.map(row => String(row.research_job_id || "")).filter(Boolean) };
+  }).immediate();
+
+  for (const jobId of result.jobIds) {
+    const job = getJob(jobId, userId);
+    if (job && !job.cancelled) requestJobCancellation(job, "Autonomy goal deleted");
+  }
+  return { deleted: result.deleted, cancelledRuns: result.cancelledRuns };
+}
+
 /** Atomically claim due goals and reserve a per-user daily run slot. */
 export function claimDueAutonomyRuns(now = new Date()): DueAutonomyRun[] {
   const db = getDb();
@@ -98,18 +128,53 @@ export function claimDueAutonomyRuns(now = new Date()): DueAutonomyRun[] {
   }).immediate();
 }
 
-export function linkAutonomyResearch(runId: string, researchJobId: string): void {
-  getDb().prepare("UPDATE autonomy_runs SET research_job_id=?,status='running' WHERE id=?").run(researchJobId, runId);
+/** Link only a still-queued run. A concurrent stop/delete wins the race. */
+export function linkAutonomyResearch(runId: string, researchJobId: string): boolean {
+  return getDb().prepare("UPDATE autonomy_runs SET research_job_id=?,status='running' WHERE id=? AND status='queued'")
+    .run(researchJobId, runId).changes > 0;
 }
 
 export function failAutonomyRun(runId: string, error: string): void {
-  getDb().prepare("UPDATE autonomy_runs SET status='failed',error=?,finished_at=? WHERE id=?")
-    .run(error.slice(0, 1000), new Date().toISOString(), runId);
+  getDb().prepare("UPDATE autonomy_runs SET status='failed',error=?,finished_at=? WHERE id=? AND status IN ('queued','running')")
+    .run(sanitizeError(error), new Date().toISOString(), runId);
+}
+
+/**
+ * Stop queued and in-flight work for a user, or for one goal. Marking runs
+ * cancelled in the same SQLite transaction closes the race with dispatch;
+ * linked research jobs then receive the existing cooperative cancellation.
+ */
+export function cancelAutonomyRuns(userId: string, goalId?: string, reason = "Autonomy stopped by user"): { cancelledRuns: number; jobIds: string[] } {
+  const db = getDb();
+  const goalFilter = goalId ? " AND r.goal_id = ?" : "";
+  const args: unknown[] = goalId ? [userId, goalId] : [userId];
+  const jobIds = db.transaction(() => {
+    const rows = db.prepare(`SELECT r.research_job_id FROM autonomy_runs r
+      LEFT JOIN research_jobs j ON j.id=r.research_job_id AND j.user_id=r.user_id
+      WHERE r.user_id=? AND r.status IN ('queued','running')
+        AND (r.research_job_id IS NULL OR COALESCE(j.status,'') NOT IN ('completed','failed'))${goalFilter}`)
+      .all(...args) as Array<{ research_job_id?: string | null }>;
+    const result = db.prepare(`UPDATE autonomy_runs SET status='cancelled',error=?,finished_at=?
+      WHERE user_id=? AND status IN ('queued','running')
+        AND (research_job_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM research_jobs j WHERE j.id=autonomy_runs.research_job_id
+            AND j.user_id=autonomy_runs.user_id AND j.status IN ('completed','failed')
+        ))${goalId ? " AND goal_id=?" : ""}`)
+      .run(reason, new Date().toISOString(), ...args);
+    return { jobIds: rows.map(row => String(row.research_job_id || "")).filter(Boolean), cancelledRuns: result.changes };
+  }).immediate();
+
+  for (const jobId of jobIds.jobIds) {
+    const job = getJob(jobId, userId);
+    if (job && !job.cancelled) requestJobCancellation(job, reason);
+  }
+  return jobIds;
 }
 
 export function listAutonomyRuns(userId: string, limit = 50): Record<string, unknown>[] {
   return getDb().prepare(`SELECT r.id,r.user_id,r.goal_id,r.research_job_id,r.error,r.started_at,
       CASE
+        WHEN r.status = 'cancelled' THEN 'cancelled'
         WHEN r.status = 'failed' OR j.status = 'failed' THEN 'failed'
         WHEN j.status = 'completed' THEN 'completed'
         ELSE r.status

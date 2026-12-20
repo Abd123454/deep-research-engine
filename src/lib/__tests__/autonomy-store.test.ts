@@ -44,10 +44,20 @@ vi.mock("../db", () => ({
             if (row) Object.assign(row, { next_run_at: nextRunAt, updated_at: updatedAt });
           } else if (sql.includes("UPDATE autonomy_runs SET research_job_id")) {
             const [jobId, id] = args; const row = state.runs.get(String(id));
-            if (row) Object.assign(row, { research_job_id: jobId, status: "running" });
+            if (row?.status === "queued") Object.assign(row, { research_job_id: jobId, status: "running" });
+            return { changes: row?.status === "running" && row.research_job_id === jobId ? 1 : 0 };
           } else if (sql.includes("UPDATE autonomy_runs SET status='failed'")) {
             const [error, finishedAt, id] = args; const row = state.runs.get(String(id));
-            if (row) Object.assign(row, { error, finished_at: finishedAt, status: "failed" });
+            if (row && (row.status === "queued" || row.status === "running")) Object.assign(row, { error, finished_at: finishedAt, status: "failed" });
+          } else if (sql.includes("UPDATE autonomy_runs SET status='cancelled'")) {
+            const [error, finishedAt, userId, goalId] = args;
+            let changes = 0;
+            for (const row of state.runs.values()) {
+              const job = state.researchJobs.get(String(row.research_job_id));
+              const matches = row.user_id === userId && (!goalId || row.goal_id === goalId) && (row.status === "queued" || row.status === "running") && (!job || (job.status !== "completed" && job.status !== "failed"));
+              if (matches) { Object.assign(row, { error, finished_at: finishedAt, status: "cancelled" }); changes += 1; }
+            }
+            return { changes };
           }
           return { changes: 1 };
         },
@@ -58,6 +68,10 @@ vi.mock("../db", () => ({
             const [userId, day] = args;
             const count = [...state.runs.values()].filter(r => r.user_id === userId && String(r.started_at).slice(0, 10) === String(day).slice(0, 10)).length;
             return { count };
+          }
+          if (sql.includes("SELECT id FROM autonomy_goals WHERE id")) {
+            const row = state.goals.get(String(args[0]));
+            return row?.user_id === args[1] ? { id: row.id } : undefined;
           }
           if (sql.includes("SELECT * FROM autonomy_goals WHERE id")) {
             const row = state.goals.get(String(args[0]));
@@ -71,6 +85,13 @@ vi.mock("../db", () => ({
             return [...state.goals.values()].filter(g => g.status === "active" && String(g.next_run_at) <= timestamp && state.settings.get(String(g.user_id))?.enabled === 1);
           }
           if (sql.includes("SELECT * FROM autonomy_goals WHERE user_id")) return [...state.goals.values()].filter(g => g.user_id === args[0]);
+          if (sql.includes("SELECT r.research_job_id FROM autonomy_runs r")) {
+            const [userId, goalId] = args;
+            return [...state.runs.values()].filter(r => {
+              const job = state.researchJobs.get(String(r.research_job_id));
+              return r.user_id === userId && (!goalId || r.goal_id === goalId) && (r.status === "queued" || r.status === "running") && (!job || (job.status !== "completed" && job.status !== "failed"));
+            }).map(r => ({ research_job_id: r.research_job_id }));
+          }
           if (sql.includes("FROM autonomy_runs r LEFT JOIN")) {
             const [userId] = args;
             return [...state.runs.values()].filter(r => r.user_id === userId).map(r => {
@@ -80,7 +101,7 @@ vi.mock("../db", () => ({
                 ...r,
                 research_status: researchStatus,
                 report: job?.report,
-                status: r.status === "failed" || researchStatus === "failed" ? "failed" : researchStatus === "completed" ? "completed" : r.status,
+                status: r.status === "cancelled" ? "cancelled" : r.status === "failed" || researchStatus === "failed" ? "failed" : researchStatus === "completed" ? "completed" : r.status,
                 finished_at: researchStatus === "completed" || researchStatus === "failed" ? job?.updated_at : r.finished_at,
               };
             });
@@ -96,7 +117,7 @@ vi.mock("../db", () => ({
   }),
 }));
 
-import { claimDueAutonomyRuns, createAutonomyGoal, getAutonomySettings, listAutonomyRuns, linkAutonomyResearch, updateAutonomySettings } from "../autonomy-store";
+import { cancelAutonomyRuns, claimDueAutonomyRuns, createAutonomyGoal, deleteAutonomyGoalAndCancel, failAutonomyRun, getAutonomySettings, listAutonomyRuns, linkAutonomyResearch, updateAutonomySettings } from "../autonomy-store";
 
 describe("autonomous goal scheduler safeguards", () => {
   beforeEach(() => { state.settings.clear(); state.goals.clear(); state.runs.clear(); state.researchJobs.clear(); });
@@ -132,6 +153,59 @@ describe("autonomous goal scheduler safeguards", () => {
       report: "Done",
       finished_at: "2099-01-01T01:00:00.000Z",
     });
+  });
+
+  it("cancels a queued run before dispatch and prevents a late research link", () => {
+    updateAutonomySettings("user-a", { enabled: true });
+    const goal = createAutonomyGoal("user-a", "Daily research", "Summarize one topic", 60);
+    const [claimed] = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
+    if (!claimed) throw new Error("Expected a due autonomy goal to be claimed");
+
+    expect(cancelAutonomyRuns("user-a", goal.id)).toMatchObject({ cancelledRuns: 1, jobIds: [] });
+    expect(linkAutonomyResearch(claimed.runId, "late-job")).toBe(false);
+    expect(listAutonomyRuns("user-a")[0]?.status).toBe("cancelled");
+  });
+
+  it("deletes a goal and cancels its queued run atomically", () => {
+    updateAutonomySettings("user-a", { enabled: true });
+    const goal = createAutonomyGoal("user-a", "Daily research", "Summarize one topic", 60);
+    const [claimed] = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
+    if (!claimed) throw new Error("Expected a due autonomy goal to be claimed");
+
+    expect(deleteAutonomyGoalAndCancel("user-a", goal.id)).toEqual({ deleted: true, cancelledRuns: 1 });
+    expect(linkAutonomyResearch(claimed.runId, "late-job")).toBe(false);
+    expect(state.goals.has(goal.id)).toBe(false);
+    expect(listAutonomyRuns("user-a")[0]?.status).toBe("cancelled");
+  });
+
+  it("cancels active linked work while preserving a completed research result", () => {
+    updateAutonomySettings("user-a", { enabled: true });
+    const first = createAutonomyGoal("user-a", "Goal one", "Summarize one topic", 60);
+    const second = createAutonomyGoal("user-a", "Goal two", "Summarize another topic", 60);
+    const claimed = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
+    expect(claimed).toHaveLength(2);
+    const byGoal = new Map(claimed.map(item => [item.goal.id, item]));
+    const active = byGoal.get(first.id);
+    const completed = byGoal.get(second.id);
+    if (!active || !completed) throw new Error("Expected both goals to be claimed");
+    expect(linkAutonomyResearch(active.runId, "active-job")).toBe(true);
+    expect(linkAutonomyResearch(completed.runId, "completed-job")).toBe(true);
+    state.researchJobs.set("active-job", { status: "running" });
+    state.researchJobs.set("completed-job", { status: "completed", report: "Done", updated_at: "2099-01-01T01:00:00.000Z" });
+
+    expect(cancelAutonomyRuns("user-a")).toMatchObject({ cancelledRuns: 1, jobIds: ["active-job"] });
+    const runs = listAutonomyRuns("user-a");
+    expect(runs.find(run => run.id === active.runId)?.status).toBe("cancelled");
+    expect(runs.find(run => run.id === completed.runId)?.status).toBe("completed");
+  });
+
+  it("redacts provider secrets from persisted dispatch errors", () => {
+    updateAutonomySettings("user-a", { enabled: true });
+    createAutonomyGoal("user-a", "Daily research", "Summarize one topic", 60);
+    const [claimed] = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
+    if (!claimed) throw new Error("Expected a due autonomy goal to be claimed");
+    failAutonomyRun(claimed.runId, "provider rejected nvapi-abcdefghijklmnopqrstuvwxyz1234567890");
+    expect(state.runs.get(claimed.runId)?.error).toBe("provider rejected [REDACTED]");
   });
 
   it("keeps settings isolated by user", () => {

@@ -57,9 +57,9 @@ export default function AutonomyPage() {
   async function changeSettings(values: Partial<Settings>) {
     setBusy(true); setError(""); setNotice("");
     try {
-      const response = await request<{ settings: Settings }>("/api/autonomy/settings", { method: "PATCH", body: JSON.stringify(values) });
+      const response = await request<{ settings: Settings; cancelledRuns?: number }>("/api/autonomy/settings", { method: "PATCH", body: JSON.stringify(values) });
       setSettings(response.settings);
-      setNotice(response.settings.enabled ? "تم تفعيل التشغيل الدوري." : "تم إيقاف التشغيل الدوري.");
+      setNotice(response.settings.enabled ? "تم تفعيل التشغيل الدوري." : `تم إيقاف التشغيل وإلغاء ${response.cancelledRuns || 0} مهمة جارية أو منتظرة.`);
       await refresh();
     } catch (err) { setError(err instanceof Error ? err.message : "تعذر حفظ الإعدادات."); }
     finally { setBusy(false); }
@@ -87,8 +87,8 @@ export default function AutonomyPage() {
     if (!window.confirm(`حذف الهدف «${goal.title}»؟`)) return;
     setBusy(true); setError("");
     try {
-      await request(`/api/autonomy/goals/${goal.id}`, { method: "DELETE" });
-      setNotice("حُذف الهدف."); await refresh();
+      const response = await request<{ cancelledRuns?: number }>(`/api/autonomy/goals/${goal.id}`, { method: "DELETE" });
+      setNotice(`حُذف الهدف وأُلغيت ${response.cancelledRuns || 0} مهمة جارية أو منتظرة.`); await refresh();
     } catch (err) { setError(err instanceof Error ? err.message : "تعذر حذف الهدف."); }
     finally { setBusy(false); }
   }
@@ -159,7 +159,7 @@ export default function AutonomyPage() {
           <h2 className="text-lg font-semibold">سجل التشغيل</h2>
           {runs.length === 0 && <p className="rounded-xl border border-dashed border-[#d9d4c7] p-5 text-sm text-[#6b6358]">لم ينفذ الوكيل أي مهمة بعد.</p>}
           {runs.map(run => <article key={run.id} className="rounded-2xl border border-[#d9d4c7] bg-white p-4 dark:border-[#3d3830] dark:bg-[#25221d]">
-            <div className="flex flex-wrap justify-between gap-2"><strong>{run.goal_title || "هدف محذوف"}</strong><span className="text-xs">{run.status === "completed" ? "مكتمل" : run.status === "failed" ? "فشل" : run.status === "running" ? "قيد التنفيذ" : "في الانتظار"}</span></div>
+            <div className="flex flex-wrap justify-between gap-2"><strong>{run.goal_title || "هدف محذوف"}</strong><span className="text-xs">{run.status === "completed" ? "مكتمل" : run.status === "failed" ? "فشل" : run.status === "cancelled" ? "أُلغي" : run.status === "running" ? "قيد التنفيذ" : "في الانتظار"}</span></div>
             <p className="mt-1 text-xs text-[#6b6358]">بدأ: {dateLabel(run.started_at)}{run.finished_at ? ` · انتهى: ${dateLabel(run.finished_at)}` : ""}</p>
             {run.error && <p className="mt-2 text-sm text-red-700">{run.error}</p>}
             {run.report && <details className="mt-3"><summary className="cursor-pointer text-sm font-semibold text-[#8b4513]">عرض التقرير</summary><pre className="mt-2 whitespace-pre-wrap font-sans text-sm leading-6">{run.report}</pre></details>}
