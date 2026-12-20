@@ -18,23 +18,12 @@ describe("Real cancellation (Round 11 wiring)", () => {
   });
 
   describe("searchWeb with AbortSignal", () => {
-    it("passes the signal to fetch (aborted signal → returns empty quickly)", async () => {
+    it("rejects before starting search when the signal is already aborted", async () => {
       const controller = new AbortController();
       controller.abort("test");
 
-      // fetch should be called with an already-aborted signal and reject.
-      fetchMock.mockImplementation((_url, opts) => {
-        if (opts?.signal?.aborted) {
-          return Promise.reject(new DOMException("Aborted", "AbortError"));
-        }
-        return Promise.resolve(new Response("[]", { status: 200 }));
-      });
-
-      // searchWeb catches errors and returns empty results — it doesn't throw.
-      const results = await searchWeb("test query", 5, controller.signal);
-      expect(Array.isArray(results)).toBe(true);
-      // With an aborted signal, no results should come back.
-      expect(results.length).toBe(0);
+      await expect(searchWeb("test query", 5, controller.signal)).rejects.toBe("test");
+      expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it("aborts mid-request when signal fires", async () => {
@@ -58,9 +47,7 @@ describe("Real cancellation (Round 11 wiring)", () => {
       // Abort after 50ms.
       setTimeout(() => controller.abort("user cancelled"), 50);
 
-      // searchWeb catches errors and returns empty results — it doesn't throw.
-      const results = await promise;
-      expect(Array.isArray(results)).toBe(true);
+      await expect(promise).rejects.toBe("user cancelled");
     }, 10000);
 
     it("works normally when signal is not aborted", async () => {
