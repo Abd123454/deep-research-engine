@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Plus, Search, Trash2, MessageSquare, FileText, Zap, Settings,
@@ -231,6 +232,7 @@ export const Sidebar = React.memo(function Sidebar({
             </div>
 
             <div className="shrink-0 border-t border-[#d9d4c7] dark:border-[#3d3830] p-3 flex items-center justify-between">
+              <Link href="/autonomy" className="rounded-lg px-2 py-2 text-xs font-medium text-[#6b6358] hover:bg-[#2a2620]/5 dark:text-[#b9b0a2] dark:hover:bg-[#e8e3d8]/5">الوكيل المستقل</Link>
               <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Settings">
                 <Settings className="h-4 w-4 text-[#6b6358] dark:text-[#9a9080]" aria-hidden="true" />
               </Button>
