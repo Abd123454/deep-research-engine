@@ -57,7 +57,7 @@ describe("/api/memories", () => {
     const response = await POST(req("POST", { type: "fact", content: " User studies software engineering " }));
     expect(response.status).toBe(201);
     await expect(response.json()).resolves.toMatchObject({ ok: true, memory: { id: "memory-1" } });
-    expect(state.audit).toHaveBeenCalledWith("memory.create", "user-a", expect.anything(), { memoryId: "memory-1", type: "fact" });
+    expect(state.audit).toHaveBeenCalledWith("memory.create", "user-a", expect.any(NextRequest), { count: 1 });
   });
 
   it("rejects invalid memory type and oversized content", async () => {
