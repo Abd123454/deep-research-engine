@@ -65,4 +65,4 @@ A saved goal only authorizes recurring research and report generation. It does n
 
 ## 6. Validation record
 
-The current head was checked in GitHub Actions. Run `50594209145` reports success for lint, TypeScript, 553 tests with one skipped, npm lint/tests, ESLint security checks, Gitleaks, and both Docker image targets. This is CI validation; it is not a live Redis/provider integration test or production deployment.
+The prior head (`43a6e34`) was checked in GitHub Actions. Run `50594209145` reports success for lint, TypeScript, 553 tests with one skipped, npm lint/tests, ESLint security checks, Gitleaks, and both Docker image targets. The follow-up commit `bc94f52` adds cancellation/deletion race coverage and has not yet received a CI result in this record. The source mirror used for this review does not include the package manifest, so the new tests were not run locally. Prior CI is not a live Redis/provider integration test or production deployment.
