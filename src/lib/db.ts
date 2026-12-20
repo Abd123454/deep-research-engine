@@ -138,6 +138,37 @@ function initSqliteSchema(db: SqliteDatabase): void {
     CREATE INDEX IF NOT EXISTS idx_research_user ON research_jobs(user_id);
     CREATE INDEX IF NOT EXISTS idx_research_status ON research_jobs(status);
 
+    CREATE TABLE IF NOT EXISTS autonomy_settings (
+      user_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      max_runs_per_day INTEGER NOT NULL DEFAULT 3,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS autonomy_goals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      instruction TEXT NOT NULL,
+      interval_minutes INTEGER NOT NULL DEFAULT 1440,
+      status TEXT NOT NULL DEFAULT 'active',
+      next_run_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_autonomy_goals_due ON autonomy_goals(status, next_run_at);
+    CREATE INDEX IF NOT EXISTS idx_autonomy_goals_user ON autonomy_goals(user_id);
+    CREATE TABLE IF NOT EXISTS autonomy_runs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      goal_id TEXT NOT NULL,
+      research_job_id TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      error TEXT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_autonomy_runs_user_time ON autonomy_runs(user_id, started_at DESC);
+
     CREATE TABLE IF NOT EXISTS documents (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,

@@ -9,6 +9,7 @@ import { logger } from "./logger";
 
 const RESEARCH_WORKER_HEARTBEAT_PREFIX = "quaesitor:worker:research";
 const RESEARCH_WORKER_HEARTBEAT_TTL_SECONDS = 15;
+const AUTONOMY_QUEUE_NAME = "autonomy";
 
 let connection: IORedis | null = null;
 
@@ -81,6 +82,7 @@ export async function isResearchWorkerReady(): Promise<boolean> {
 let researchQueue: Queue | null = null;
 let emailQueue: Queue | null = null;
 let memoryQueue: Queue | null = null;
+let autonomyQueue: Queue | null = null;
 
 function getResearchQueue(): Queue | null {
   if (!researchQueue) {
@@ -129,6 +131,32 @@ function getMemoryQueue(): Queue | null {
     });
   }
   return memoryQueue;
+}
+
+function getAutonomyQueue(): Queue | null {
+  if (!autonomyQueue) {
+    const conn = getConnection();
+    if (!conn) return null;
+    autonomyQueue = new Queue(AUTONOMY_QUEUE_NAME, {
+      connection: conn,
+      defaultJobOptions: { removeOnComplete: 100, removeOnFail: 50 },
+    });
+  }
+  return autonomyQueue;
+}
+
+/** Register one repeatable pulse; BullMQ deduplicates its repeat key. */
+export async function scheduleAutonomyPulses(): Promise<void> {
+  const queue = getAutonomyQueue();
+  if (!queue) throw new Error("Redis is required to schedule autonomy pulses");
+  const configured = Number.parseInt(process.env.AUTONOMY_PULSE_INTERVAL_MS || "300000", 10);
+  const every = Number.isFinite(configured) ? Math.max(60_000, Math.min(configured, 3_600_000)) : 300_000;
+  await queue.add("pulse", {}, {
+    jobId: "autonomy-pulse",
+    repeat: { every },
+    removeOnComplete: 100,
+    removeOnFail: 50,
+  });
 }
 
 // ---------- Enqueue helpers ----------
@@ -231,12 +259,22 @@ export function createMemoryWorker(
   return new Worker("memory", async (job) => processor(job.data), { connection: conn });
 }
 
+export function createAutonomyWorker(processor: () => Promise<void>): Worker | null {
+  const conn = getConnection();
+  if (!conn) return null;
+  return new Worker(AUTONOMY_QUEUE_NAME, async () => processor(), {
+    connection: conn,
+    concurrency: 1,
+  });
+}
+
 // ---------- Cleanup ----------
 
 export async function closeQueues(): Promise<void> {
   await researchQueue?.close();
   await emailQueue?.close();
   await memoryQueue?.close();
+  await autonomyQueue?.close();
   await connection?.quit();
 }
 

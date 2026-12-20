@@ -1,0 +1,111 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const state = vi.hoisted(() => ({
+  settings: new Map<string, Record<string, unknown>>(),
+  goals: new Map<string, Record<string, unknown>>(),
+  runs: new Map<string, Record<string, unknown>>(),
+}));
+
+vi.mock("../db", () => ({
+  getDb: () => ({
+    prepare(sql: string) {
+      return {
+        run(...args: unknown[]) {
+          if (sql.includes("INSERT OR IGNORE INTO autonomy_settings")) {
+            const userId = String(args[0]);
+            if (!state.settings.has(userId)) state.settings.set(userId, { user_id: userId, enabled: 0, max_runs_per_day: 3 });
+          } else if (sql.includes("UPDATE autonomy_settings")) {
+            const [enabled, maxRuns, updatedAt, userId] = args;
+            const row = state.settings.get(String(userId));
+            if (row) Object.assign(row, { enabled, max_runs_per_day: maxRuns, updated_at: updatedAt });
+          } else if (sql.includes("INSERT INTO autonomy_goals")) {
+            const value = args[0] as Record<string, unknown>;
+            state.goals.set(String(value.id), {
+              id: value.id, user_id: value.userId, title: value.title, instruction: value.instruction,
+              interval_minutes: value.intervalMinutes, status: "active", next_run_at: value.nextRunAt,
+              created_at: value.now, updated_at: value.now,
+            });
+          } else if (sql.includes("UPDATE autonomy_goals SET title")) {
+            const [title, instruction, interval, status, updated, id, userId] = args;
+            const row = state.goals.get(String(id));
+            if (row?.user_id === userId) Object.assign(row, { title, instruction, interval_minutes: interval, status, updated_at: updated });
+          } else if (sql.includes("DELETE FROM autonomy_goals")) {
+            const [id, userId] = args;
+            const row = state.goals.get(String(id));
+            if (row?.user_id === userId) state.goals.delete(String(id));
+            return { changes: row?.user_id === userId ? 1 : 0 };
+          } else if (sql.includes("INSERT INTO autonomy_runs")) {
+            const [id, userId, goalId, startedAt] = args;
+            state.runs.set(String(id), { id, user_id: userId, goal_id: goalId, status: "queued", started_at: startedAt });
+          } else if (sql.includes("UPDATE autonomy_goals SET next_run_at")) {
+            const [nextRunAt, updatedAt, id] = args;
+            const row = state.goals.get(String(id));
+            if (row) Object.assign(row, { next_run_at: nextRunAt, updated_at: updatedAt });
+          } else if (sql.includes("UPDATE autonomy_runs SET research_job_id")) {
+            const [jobId, id] = args; const row = state.runs.get(String(id));
+            if (row) Object.assign(row, { research_job_id: jobId, status: "running" });
+          } else if (sql.includes("UPDATE autonomy_runs SET status='failed'")) {
+            const [error, finishedAt, id] = args; const row = state.runs.get(String(id));
+            if (row) Object.assign(row, { error, finished_at: finishedAt, status: "failed" });
+          }
+          return { changes: 1 };
+        },
+        get(...args: unknown[]) {
+          if (sql.includes("SELECT * FROM autonomy_settings")) return state.settings.get(String(args[0]));
+          if (sql.includes("SELECT max_runs_per_day")) return state.settings.get(String(args[0]));
+          if (sql.includes("SELECT COUNT(*) AS count FROM autonomy_runs")) {
+            const [userId, day] = args;
+            const count = [...state.runs.values()].filter(r => r.user_id === userId && String(r.started_at).slice(0, 10) === String(day).slice(0, 10)).length;
+            return { count };
+          }
+          if (sql.includes("SELECT * FROM autonomy_goals WHERE id")) {
+            const row = state.goals.get(String(args[0]));
+            return row?.user_id === args[1] ? row : undefined;
+          }
+          return undefined;
+        },
+        all(...args: unknown[]) {
+          if (sql.includes("SELECT g.* FROM autonomy_goals")) {
+            const timestamp = String(args[0]);
+            return [...state.goals.values()].filter(g => g.status === "active" && String(g.next_run_at) <= timestamp && state.settings.get(String(g.user_id))?.enabled === 1);
+          }
+          if (sql.includes("SELECT * FROM autonomy_goals WHERE user_id")) return [...state.goals.values()].filter(g => g.user_id === args[0]);
+          return [];
+        },
+      };
+    },
+    transaction(fn: () => unknown) {
+      const execute = () => fn();
+      return Object.assign(execute, { immediate: execute });
+    },
+  }),
+}));
+
+import { claimDueAutonomyRuns, createAutonomyGoal, getAutonomySettings, updateAutonomySettings } from "../autonomy-store";
+
+describe("autonomous goal scheduler safeguards", () => {
+  beforeEach(() => { state.settings.clear(); state.goals.clear(); state.runs.clear(); });
+
+  it("does not schedule a user's goals until autonomy is explicitly enabled", () => {
+    const goal = createAutonomyGoal("user-a", "Study systems", "Research weekly topics and summarize progress", 60);
+    expect(getAutonomySettings("user-a").enabled).toBe(false);
+    expect(claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"))).toEqual([]);
+    expect(state.goals.has(goal.id)).toBe(true);
+  });
+
+  it("claims due goals once and enforces the per-user daily run limit", () => {
+    updateAutonomySettings("user-a", { enabled: true, maxRunsPerDay: 1 });
+    const first = createAutonomyGoal("user-a", "Learn Linux", "Study one Linux administration topic daily", 60);
+    const second = createAutonomyGoal("user-a", "Improve English", "Research one beginner English lesson daily", 60);
+    const claimed = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
+    expect(claimed).toHaveLength(1);
+    expect([first.id, second.id]).toContain(claimed[0]?.goal.id);
+    expect(state.runs.size).toBe(1);
+  });
+
+  it("keeps settings isolated by user", () => {
+    updateAutonomySettings("user-a", { enabled: true });
+    expect(getAutonomySettings("user-a").enabled).toBe(true);
+    expect(getAutonomySettings("user-b").enabled).toBe(false);
+  });
+});

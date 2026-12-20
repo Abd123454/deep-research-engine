@@ -5,16 +5,18 @@
 import { researchWorker } from "./src/workers/research-worker";
 import { emailWorker } from "./src/workers/email-worker";
 import { memoryWorker } from "./src/workers/memory-worker";
+import { autonomyWorker } from "./src/workers/autonomy-worker";
 import {
   clearResearchWorkerReady,
   closeQueues,
   markResearchWorkerReady,
+  scheduleAutonomyPulses,
 } from "./src/lib/queue";
 import { logger } from "./src/lib/logger";
 
 logger.info("Starting BullMQ workers...");
 
-if (!researchWorker && !emailWorker && !memoryWorker) {
+if (!researchWorker && !emailWorker && !memoryWorker && !autonomyWorker) {
   logger.error("No workers created — Redis is unavailable or not configured.");
   process.exit(1);
 }
@@ -25,7 +27,7 @@ let stopping = false;
 
 try {
   await Promise.all(
-    [researchWorker, emailWorker, memoryWorker]
+    [researchWorker, emailWorker, memoryWorker, autonomyWorker]
       .filter((worker): worker is NonNullable<typeof worker> => worker !== null)
       .map((worker) => worker.waitUntilReady())
   );
@@ -37,6 +39,7 @@ try {
       });
     }, 5_000);
   }
+  if (autonomyWorker) await scheduleAutonomyPulses();
 } catch (err) {
   logger.error({ err }, "BullMQ workers failed to become ready");
   process.exit(1);
@@ -54,6 +57,7 @@ async function shutdown(signal: string) {
       researchWorker?.close(),
       emailWorker?.close(),
       memoryWorker?.close(),
+      autonomyWorker?.close(),
     ]);
     await closeQueues();
   } catch (err) {
