@@ -98,7 +98,7 @@ export async function recallRelevantMemories(
 
         // Include keyword matches so manually corrected memories with an invalidated
         // embedding remain recallable. Every query is still scoped to the authenticated user.
-        const keywords = query.toLowerCase().split(/\\s+/).filter((word) => word.length > 3).slice(0, 5);
+        const keywords = query.toLowerCase().split(/\s+/).filter((word) => word.length > 3).slice(0, 5);
         const textRows = keywords.length > 0
           ? await prisma.longTermMemory.findMany({
               where: {
