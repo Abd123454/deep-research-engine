@@ -119,10 +119,12 @@ describe("autonomous goal scheduler safeguards", () => {
   });
 
   it("reflects the linked research job's final state in the autonomy run history", () => {
+    updateAutonomySettings("user-a", { enabled: true });
     const goal = createAutonomyGoal("user-a", "Daily research", "Summarize one topic", 60);
     const [claimed] = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
     expect(claimed?.goal.id).toBe(goal.id);
-    linkAutonomyResearch(claimed!.runId, "job-1");
+    if (!claimed) throw new Error("Expected a due autonomy goal to be claimed");
+    linkAutonomyResearch(claimed.runId, "job-1");
     state.researchJobs.set("job-1", { status: "completed", report: "Done", updated_at: "2099-01-01T01:00:00.000Z" });
 
     expect(listAutonomyRuns("user-a")[0]).toMatchObject({
