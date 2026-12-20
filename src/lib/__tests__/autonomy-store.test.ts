@@ -71,7 +71,8 @@ vi.mock("../db", () => ({
           }
           if (sql.includes("SELECT id FROM autonomy_goals WHERE id")) {
             const row = state.goals.get(String(args[0]));
-            return row?.user_id === args[1] ? { id: row.id } : undefined;
+            if (!row || row.user_id !== args[1]) return undefined;
+            return { id: row.id };
           }
           if (sql.includes("SELECT * FROM autonomy_goals WHERE id")) {
             const row = state.goals.get(String(args[0]));
