@@ -29,7 +29,7 @@ vi.mock("../db", () => ({
           } else if (sql.includes("UPDATE research_jobs SET cancelled")) {
             const [error, updatedAt, id, userId] = args;
             const row = rows.get(String(id));
-            if (row?.user_id === userId) Object.assign(row, { cancelled: 1, error, status: "failed", updated_at: updatedAt });
+            if (row && row.user_id === userId) Object.assign(row, { cancelled: 1, error, status: "failed", updated_at: updatedAt });
           }
           return { changes: 1 };
         },
@@ -78,7 +78,7 @@ describe("research job persistence across web and worker processes", () => {
     requestJobCancellation(job);
 
     expect(job.cancelled).toBe(true);
-    expect(job.abortController.signal.aborted).toBe(true);
+    expect(job.abortController?.signal.aborted).toBe(true);
     expect(getJob(job.id, "owner-42")).toMatchObject({ status: "failed", cancelled: true, error: "Cancelled by user" });
   });
 });

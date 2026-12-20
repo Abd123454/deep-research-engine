@@ -163,7 +163,7 @@ export async function runResearch(jobId: string): Promise<void> {
     if (Date.now() > serverDeadline && job.status !== "completed" && job.status !== "failed") {
       job.error = `Server-side timeout: job exceeded ${SERVER_TIMEOUT_MS / 60000} minutes.`;
       job.cancelled = true;
-      job.abortController.abort(new Error(job.error));
+      job.abortController?.abort(new Error(job.error));
       setStatus(job, "failed");
       log(job, "error", "failed", job.error);
     }

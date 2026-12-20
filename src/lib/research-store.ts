@@ -338,8 +338,8 @@ export function getJob(id: string, ownerId?: string): ResearchJob | undefined {
         memJob.cancelled = job.cancelled;
         memJob.error = job.error;
         if (job.finishedAt) memJob.finishedAt = job.finishedAt;
-        if (job.cancelled && !memJob.abortController.signal.aborted) {
-          memJob.abortController.abort(new Error(job.error || "Cancelled by user"));
+        if (job.cancelled && !memJob.abortController?.signal.aborted) {
+          memJob.abortController?.abort(new Error(job.error || "Cancelled by user"));
         }
         return memJob;
       }
@@ -367,7 +367,7 @@ export function refreshJobCancellation(job: ResearchJob): boolean {
     if (row?.cancelled === 1 && !job.cancelled) {
       job.cancelled = true;
       job.error = row.error || "Cancelled by user";
-      job.abortController.abort(new Error(job.error));
+      job.abortController?.abort(new Error(job.error));
     }
     return job.cancelled;
   } catch (err) {
@@ -380,7 +380,7 @@ export function refreshJobCancellation(job: ResearchJob): boolean {
 export function requestJobCancellation(job: ResearchJob, message = "Cancelled by user"): void {
   job.cancelled = true;
   job.error = message;
-  job.abortController.abort(new Error(message));
+  job.abortController?.abort(new Error(message));
   const db = getDb();
   if (!db) return;
   db.prepare("UPDATE research_jobs SET cancelled = 1, error = ?, status = 'failed', updated_at = ? WHERE id = ? AND user_id = ?")

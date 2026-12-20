@@ -612,9 +612,7 @@ async function crossProviderFallback(
     try {
       const provider = new ZAIProvider();
       if (provider.isAvailable()) {
-        opts.signal?.throwIfAborted();
         const result = await provider.smart(opts);
-        opts.signal?.throwIfAborted();
         recordSuccess("zai");
         logger.info({ module: "llm-provider", provider: "zai" }, "Cross-provider fallback succeeded via Z.AI");
         return { ...result, provider: result.provider as unknown as LLMProvider };
@@ -622,7 +620,6 @@ async function crossProviderFallback(
         logger.debug({ module: "llm-provider", provider: "zai" }, "Z.AI SDK not available — skipping");
       }
     } catch (err) {
-      opts.signal?.throwIfAborted();
       recordFailure("zai");
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ module: "llm-provider", provider: "zai", err: msg.slice(0, 120) }, "Cross-provider fallback failed");
@@ -775,9 +772,7 @@ async function crossProviderFastFallback(
     try {
       const provider = new ZAIProvider();
       if (provider.isAvailable()) {
-        opts.signal?.throwIfAborted();
         const result = await provider.fast(opts);
-        opts.signal?.throwIfAborted();
         recordSuccess("zai");
         logger.info({ module: "llm-provider", provider: "zai", path: "fast" }, "Cross-provider fast fallback succeeded via Z.AI");
         return { ...result, provider: result.provider as unknown as LLMProvider };
