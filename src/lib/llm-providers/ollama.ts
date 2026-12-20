@@ -11,6 +11,7 @@ import type {
 } from "./types";
 import { env, envList } from "../env";
 import { logger } from "../logger";
+import { createAbortScope, withStreamReader } from "../abort-utils";
 
 export class OllamaProvider implements LLMProviderInterface {
   name = "ollama" as const;
@@ -48,6 +49,9 @@ export class OllamaProvider implements LLMProviderInterface {
     opts: LLMCompletionOptions,
     model: string
   ): Promise<LLMCompletionResult> {
+    opts.signal?.throwIfAborted();
+    const scope = createAbortScope(opts.signal, 120_000, "Ollama request");
+    try {
     const body: Record<string, unknown> = {
       model,
       messages: opts.messages,
@@ -62,21 +66,24 @@ export class OllamaProvider implements LLMProviderInterface {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(120000), // 2 min timeout for local models
+      signal: scope.signal,
     });
 
+    scope.signal?.throwIfAborted();
     if (!res.ok) {
       const text = await res.text().catch(() => "");
+      scope.signal?.throwIfAborted();
       throw new Error(`Ollama error (${res.status}): ${text.slice(0, 300)}`);
     }
 
     if (opts.stream && res.body) {
       let fullContent = "";
-      const reader = res.body.getReader();
+      await withStreamReader(res.body, scope.signal, async reader => {
       const decoder = new TextDecoder();
       let buffer = "";
       for (;;) {
         const { done, value } = await reader.read();
+        scope.signal?.throwIfAborted();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -86,19 +93,23 @@ export class OllamaProvider implements LLMProviderInterface {
           try {
             const chunk = JSON.parse(line) as { message?: { content?: string }; done?: boolean };
             const token = chunk.message?.content;
-            if (token) { fullContent += token; opts.onToken?.(token); }
+            if (token) { scope.signal?.throwIfAborted(); fullContent += token; opts.onToken?.(token); }
           } catch (err) {
+            scope.signal?.throwIfAborted();
   Sentry.captureException(err);
 /* skip */ 
 }
         }
       }
+      });
+      scope.signal?.throwIfAborted();
       const tokens = Math.ceil(fullContent.length / 4);
       return { content: fullContent, tokensUsed: tokens, model, provider: "ollama", cost: 0 };
     }
 
     // Non-streaming: Ollama returns NDJSON (one JSON object per line).
     const text = await res.text();
+    scope.signal.throwIfAborted();
     const lines = text.trim().split("\n").filter(Boolean);
     let content = "";
     let evalCount = 0;
@@ -113,14 +124,19 @@ export class OllamaProvider implements LLMProviderInterface {
 }
     }
     return { content, tokensUsed: evalCount || Math.ceil(content.length / 4), model, provider: "ollama", cost: 0 };
+    } finally {
+      scope.dispose();
+    }
   }
 
   async smart(opts: LLMCompletionOptions): Promise<LLMCompletionResult> {
     let lastErr: unknown;
     for (const model of this.models) {
+      opts.signal?.throwIfAborted();
       try {
         return await this.completeSingle(opts, model);
       } catch (err) {
+        opts.signal?.throwIfAborted();
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn(
@@ -137,3 +153,4 @@ export class OllamaProvider implements LLMProviderInterface {
     return this.completeSingle(opts, fastModel);
   }
 }
+

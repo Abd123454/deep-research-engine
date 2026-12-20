@@ -21,6 +21,7 @@ import { requireAuth, getUserId } from "@/lib/auth";
 import { logSensitiveAction } from "@/lib/audit";
 import { checkLimit as checkPlanLimit } from "@/lib/plan-limits";
 import { sanitizeError } from "@/lib/sanitize-error";
+import { CleanupUncertainError } from "@/lib/abort-utils";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -65,15 +66,13 @@ export async function POST(req: NextRequest) {
   }
 
   // Check for LLM provider.
-  // P-ZAI: the Z.AI in-process SDK is always available in the sandbox
-  // (no env var needed), so we treat it as a valid provider.
   const hasNvidia = !!process.env.NVIDIA_API_KEY;
   const hasOpenai = !!process.env.OPENAI_API_KEY;
   const hasAnthropic = !!process.env.ANTHROPIC_API_KEY;
   const hasOllama = !!process.env.OLLAMA_URL;
-  const hasZai = process.env.ZAI_DISABLED !== "1" && process.env.ZAI_DISABLED !== "true";
-  if (!hasNvidia && !hasOpenai && !hasAnthropic && !hasOllama && !hasZai) {
-    return Response.json({ error: "No LLM provider configured." }, { status: 503 });
+  // Z.AI SDK has no verified cancellation contract; reject Z.AI-only swarm runs.
+  if (!hasNvidia && !hasOpenai && !hasAnthropic && !hasOllama) {
+    return Response.json({ error: "No cancellable LLM provider configured for swarm." }, { status: 503 });
   }
 
   // Sanitize input (blocks prompt injection).
@@ -98,14 +97,19 @@ export async function POST(req: NextRequest) {
   // Set up SSE stream.
   const encoder = new TextEncoder();
   const abortController = new AbortController();
+  const onRequestAbort = () => abortController.abort(req.signal.reason);
+  if (req.signal.aborted) onRequestAbort();
+  else req.signal.addEventListener("abort", onRequestAbort, { once: true });
 
   const stream = new ReadableStream({
     async start(controller) {
       const emit = (event: SwarmEvent) => {
+        if (abortController.signal.aborted) return;
         try {
           controller.enqueue(encoder.encode(serializeSSE(event)));
         } catch (err) {
   Sentry.captureException(err);
+          abortController.abort(err);
 // controller already closed.
         
 }
@@ -124,9 +128,11 @@ export async function POST(req: NextRequest) {
         // P0-10: sanitize the error before sending to the client —
         // LLM provider errors can include the request URL, Authorization
         // header, or connection string, all of which contain secrets.
+        if (err instanceof CleanupUncertainError) Sentry.captureException(err);
         const msg = sanitizeError(err);
         emit({ type: "error", message: msg });
       } finally {
+        req.signal.removeEventListener("abort", onRequestAbort);
         releaseConcurrency(ip);
         try {
           controller.close();
@@ -151,3 +157,4 @@ export async function POST(req: NextRequest) {
     },
   });
 }
+

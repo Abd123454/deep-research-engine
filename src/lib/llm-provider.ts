@@ -29,6 +29,7 @@ import { AnthropicProvider } from "./llm-providers/anthropic";
 import { OllamaProvider } from "./llm-providers/ollama";
 import { ZAIProvider } from "./llm-providers/zai";
 import { getCachedPrompt, setCachedPrompt } from "./prompt-cache";
+import { abortableDelay, createAbortScope, withStreamReader } from "./abort-utils";
 import { wrapUserQuery } from "./prompt-security";
 
 // ---------- Circuit breaker (per-provider) ----------
@@ -128,6 +129,7 @@ export interface LLMMessage {
 }
 
 export interface LLMCompletionOptions {
+  signal?: AbortSignal;
   messages: LLMMessage[];
   maxTokens?: number;
   temperature?: number;
@@ -176,7 +178,6 @@ export function getNvidiaBaseUrl(): string {
   return env("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1");
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function isRetryableLLMError(msg: string): boolean {
   const m = msg.toLowerCase();
@@ -216,18 +217,23 @@ function isAuthError(msg: string): boolean {
 async function withRetry<T>(
   fn: () => Promise<T>,
   label: string,
-  retries = 1
+  retries = 1,
+  signal?: AbortSignal,
 ): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    signal?.throwIfAborted();
     try {
-      return await fn();
+      const result = await fn();
+      signal?.throwIfAborted();
+      return result;
     } catch (err) {
+      signal?.throwIfAborted();
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       // Only retry once on rate-limit errors; the fallback chain handles the rest.
       if (attempt < retries && isRetryableLLMError(msg)) {
-        await sleep(1000);
+        await abortableDelay(1000, signal);
         continue;
       }
       break;
@@ -265,6 +271,7 @@ async function nvidiaCompleteSingle(
   opts: LLMCompletionOptions,
   model: string
 ): Promise<LLMCompletionResult> {
+  opts.signal?.throwIfAborted();
   const apiKey = env("NVIDIA_API_KEY");
   if (!apiKey) {
     throw new Error(
@@ -323,13 +330,11 @@ async function nvidiaCompleteSingle(
   // forces a hard 30s ceiling on the request. For streaming, the timeout
   // applies to receiving the response headers; once the stream starts we
   // clear the timer so a legitimately long stream isn't killed.
-  const controller = new AbortController();
   const timeoutMs = 30_000;
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-  let res: Response;
+  const scope = createAbortScope(opts.signal, timeoutMs, "NVIDIA request");
   try {
-    res = await fetch(url, {
+    scope.signal.throwIfAborted();
+    const res = await fetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -337,47 +342,27 @@ async function nvidiaCompleteSingle(
         Accept: opts.stream ? "text/event-stream" : "application/json",
       },
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: scope.signal,
     });
-    // Headers arrived — for streaming, let the stream run as long as it
-    // keeps producing chunks. For non-streaming the body read below is
-    // typically fast (single JSON blob) and covered by the timer; we
-    // clear it explicitly after `res.json()`.
-    if (opts.stream) {
-      clearTimeout(timeout);
+    scope.signal.throwIfAborted();
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      scope.signal.throwIfAborted();
+      throw new Error(`NVIDIA NIM request failed (${res.status} ${res.statusText}): ${text.slice(0, 300)}`);
     }
-  } catch (err) {
-    clearTimeout(timeout);
-    // AbortError -> surface as a retryable timeout so the model-fallback
-    // chain can try the next model.
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error(
-        `NVIDIA NIM request timed out after ${timeoutMs}ms (model: ${model})`
-      );
-    }
-    throw err;
-  }
-
-  if (!res.ok) {
-    if (!opts.stream) clearTimeout(timeout);
-    const text = await res.text().catch(() => "");
-    throw new Error(
-      `NVIDIA NIM request failed (${res.status} ${res.statusText}): ${text.slice(
-        0,
-        300
-      )}`
-    );
-  }
+    // Keep the parent link alive even after the header deadline is cleared.
+    if (opts.stream) scope.clearDeadline();
 
   // --- Streaming path: parse SSE chunks, call onToken for each ---
   if (opts.stream && res.body) {
     let fullContent = "";
-    const reader = res.body.getReader();
+    await withStreamReader(res.body, scope.signal, async reader => {
     const decoder = new TextDecoder();
     let buffer = "";
 
     for (;;) {
       const { done, value } = await reader.read();
+      scope.signal.throwIfAborted();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -396,10 +381,12 @@ async function nvidiaCompleteSingle(
           };
           const token = chunk.choices?.[0]?.delta?.content;
           if (token) {
+            scope.signal.throwIfAborted();
             fullContent += token;
             opts.onToken?.(token);
           }
         } catch (err) {
+          scope.signal.throwIfAborted();
   Sentry.captureException(err);
 // skip unparseable chunks
         
@@ -407,6 +394,8 @@ async function nvidiaCompleteSingle(
       }
     }
 
+    });
+    scope.signal.throwIfAborted();
     recordSuccess("nvidia");
     return {
       content: fullContent,
@@ -421,7 +410,7 @@ async function nvidiaCompleteSingle(
 
   // --- Non-streaming path ---
   const data = (await res.json()) as NvidiaResponse;
-  clearTimeout(timeout);
+  scope.signal.throwIfAborted();
   const msg = data.choices?.[0]?.message;
 
   // Some reasoning models return content=null and put the output in
@@ -450,6 +439,13 @@ async function nvidiaCompleteSingle(
     model,
     provider: "nvidia",
   };
+  } catch (err) {
+    opts.signal?.throwIfAborted();
+    scope.signal.throwIfAborted();
+    throw err;
+  } finally {
+    scope.dispose();
+  }
 }
 
 // Try each model in the fallback chain. For retryable errors (429/503/timeout),
@@ -461,6 +457,7 @@ async function nvidiaCompleteWithFallback(
   opts: LLMCompletionOptions,
   models: string[]
 ): Promise<LLMCompletionResult> {
+  opts.signal?.throwIfAborted();
   let lastErr: unknown;
   const tried: string[] = [];
   let tokensEmitted = false;
@@ -501,12 +498,14 @@ async function nvidiaCompleteWithFallback(
   const wrappedOpts: LLMCompletionOptions = {
     ...opts,
     onToken: (token: string) => {
+      if (opts.signal?.aborted) return;
       tokensEmitted = true;
       originalOnToken?.(token);
     },
   };
 
   for (let i = 0; i < models.length; i++) {
+    opts.signal?.throwIfAborted();
     const model = models[i];
     if (!model) continue;
     tried.push(model);
@@ -523,8 +522,10 @@ async function nvidiaCompleteWithFallback(
       const result = await withRetry(
         () => nvidiaCompleteSingle(wrappedOpts, model),
         `nvidia:${model}`,
-        1
+        1,
+        opts.signal,
       );
+      opts.signal?.throwIfAborted();
       // Success: record it for the circuit breaker. This resets the
       // consecutive-failure counter to 0.
       recordSuccess("nvidia");
@@ -536,6 +537,7 @@ async function nvidiaCompleteWithFallback(
       }
       return result;
     } catch (err) {
+      opts.signal?.throwIfAborted();
       lastErr = err;
       if (tokensEmitted) {
         throw err;
@@ -565,6 +567,7 @@ async function nvidiaCompleteWithFallback(
 
   // All NVIDIA models failed — record ONE provider-level failure for the
   // circuit breaker (not per-model). Then try cross-provider fallback.
+  opts.signal?.throwIfAborted();
   recordFailure("nvidia");
   const triedStr = tried.join(", ");
   logger.warn(
@@ -590,6 +593,7 @@ async function crossProviderFallback(
   opts: LLMCompletionOptions,
   nvidiaErr: unknown
 ): Promise<LLMCompletionResult> {
+  opts.signal?.throwIfAborted();
   const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
   const triedProviders: string[] = ["nvidia"];
 
@@ -600,13 +604,17 @@ async function crossProviderFallback(
   //   - It requires no operator configuration.
   //   - It's already initialized in this process.
   // Operators who want to skip it can set ZAI_DISABLED=1.
-  if (!checkCircuit("zai")) {
+  if (opts.signal) {
+    // SDK cancellation is not supported by the current adapter.
+  } else if (!checkCircuit("zai")) {
     logger.warn({ module: "llm-provider", provider: "zai" }, "Z.AI circuit open — skipping");
   } else {
     try {
       const provider = new ZAIProvider();
       if (provider.isAvailable()) {
+        opts.signal?.throwIfAborted();
         const result = await provider.smart(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("zai");
         logger.info({ module: "llm-provider", provider: "zai" }, "Cross-provider fallback succeeded via Z.AI");
         return { ...result, provider: result.provider as unknown as LLMProvider };
@@ -614,6 +622,7 @@ async function crossProviderFallback(
         logger.debug({ module: "llm-provider", provider: "zai" }, "Z.AI SDK not available — skipping");
       }
     } catch (err) {
+      opts.signal?.throwIfAborted();
       recordFailure("zai");
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ module: "llm-provider", provider: "zai", err: msg.slice(0, 120) }, "Cross-provider fallback failed");
@@ -628,11 +637,14 @@ async function crossProviderFallback(
     } else {
       try {
         const provider = new OpenAIProvider();
+        opts.signal?.throwIfAborted();
         const result = await provider.smart(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("openai");
         logger.info({ module: "llm-provider", provider: "openai" }, "Cross-provider fallback succeeded via OpenAI");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       } catch (err) {
+        opts.signal?.throwIfAborted();
         recordFailure("openai");
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ module: "llm-provider", provider: "openai", err: msg.slice(0, 120) }, "Cross-provider fallback failed");
@@ -648,11 +660,14 @@ async function crossProviderFallback(
     } else {
       try {
         const provider = new AnthropicProvider();
+        opts.signal?.throwIfAborted();
         const result = await provider.smart(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("anthropic");
         logger.info({ module: "llm-provider", provider: "anthropic" }, "Cross-provider fallback succeeded via Anthropic");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       } catch (err) {
+        opts.signal?.throwIfAborted();
         recordFailure("anthropic");
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ module: "llm-provider", provider: "anthropic", err: msg.slice(0, 120) }, "Cross-provider fallback failed");
@@ -668,11 +683,14 @@ async function crossProviderFallback(
     } else {
       try {
         const provider = new OllamaProvider();
+        opts.signal?.throwIfAborted();
         const result = await provider.smart(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("ollama");
         logger.info({ module: "llm-provider", provider: "ollama" }, "Cross-provider fallback succeeded via Ollama");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       } catch (err) {
+        opts.signal?.throwIfAborted();
         recordFailure("ollama");
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ module: "llm-provider", provider: "ollama", err: msg.slice(0, 120) }, "Cross-provider fallback failed");
@@ -682,6 +700,7 @@ async function crossProviderFallback(
   }
 
   // All providers failed.
+  opts.signal?.throwIfAborted();
   throw new Error(
     `All LLM providers failed. Tried: ${triedProviders.join(" → ")}. ` +
       `NVIDIA error: ${nvidiaMsg.slice(0, 200)}`
@@ -693,6 +712,7 @@ async function crossProviderFallback(
 async function nvidiaFast(
   opts: LLMCompletionOptions
 ): Promise<LLMCompletionResult> {
+  opts.signal?.throwIfAborted();
   // P-ZAI: if NVIDIA_API_KEY is not set, skip NVIDIA entirely and go
   // straight to cross-provider fallback (Z.AI first). Same rationale as
   // the smart-path shortcut above.
@@ -716,11 +736,14 @@ async function nvidiaFast(
     const result = await withRetry(
       () => nvidiaCompleteSingle(opts, getFastModel()),
       `nvidia-fast:${getFastModel()}`,
-      3
+      3,
+      opts.signal,
     );
+    opts.signal?.throwIfAborted();
     recordSuccess("nvidia");
     return result;
   } catch (err) {
+    opts.signal?.throwIfAborted();
     recordFailure("nvidia");
     const msg = err instanceof Error ? err.message : String(err);
     // Always try cross-provider fallback — Z.AI is available without any
@@ -739,22 +762,28 @@ async function crossProviderFastFallback(
   opts: LLMCompletionOptions,
   nvidiaErr: unknown
 ): Promise<LLMCompletionResult> {
+  opts.signal?.throwIfAborted();
   const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
   const triedProviders: string[] = ["nvidia"];
 
   // 0. Z.AI (fast path mirrors smart path)
-  if (!checkCircuit("zai")) {
+  if (opts.signal) {
+    // SDK cancellation is not supported by the current adapter.
+  } else if (!checkCircuit("zai")) {
     logger.warn({ module: "llm-provider", provider: "zai", path: "fast" }, "Z.AI circuit open — skipping");
   } else {
     try {
       const provider = new ZAIProvider();
       if (provider.isAvailable()) {
+        opts.signal?.throwIfAborted();
         const result = await provider.fast(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("zai");
         logger.info({ module: "llm-provider", provider: "zai", path: "fast" }, "Cross-provider fast fallback succeeded via Z.AI");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       }
     } catch (err) {
+      opts.signal?.throwIfAborted();
       recordFailure("zai");
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ module: "llm-provider", provider: "zai", path: "fast", err: msg.slice(0, 120) }, "Cross-provider fast fallback failed");
@@ -768,11 +797,14 @@ async function crossProviderFastFallback(
     } else {
       try {
         const provider = new OpenAIProvider();
+        opts.signal?.throwIfAborted();
         const result = await provider.fast(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("openai");
         logger.info({ module: "llm-provider", provider: "openai", path: "fast" }, "Cross-provider fast fallback succeeded via OpenAI");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       } catch (err) {
+        opts.signal?.throwIfAborted();
         recordFailure("openai");
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ module: "llm-provider", provider: "openai", path: "fast", err: msg.slice(0, 120) }, "Cross-provider fast fallback failed");
@@ -787,11 +819,14 @@ async function crossProviderFastFallback(
     } else {
       try {
         const provider = new AnthropicProvider();
+        opts.signal?.throwIfAborted();
         const result = await provider.fast(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("anthropic");
         logger.info({ module: "llm-provider", provider: "anthropic", path: "fast" }, "Cross-provider fast fallback succeeded via Anthropic");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       } catch (err) {
+        opts.signal?.throwIfAborted();
         recordFailure("anthropic");
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ module: "llm-provider", provider: "anthropic", path: "fast", err: msg.slice(0, 120) }, "Cross-provider fast fallback failed");
@@ -806,11 +841,14 @@ async function crossProviderFastFallback(
     } else {
       try {
         const provider = new OllamaProvider();
+        opts.signal?.throwIfAborted();
         const result = await provider.fast(opts);
+        opts.signal?.throwIfAborted();
         recordSuccess("ollama");
         logger.info({ module: "llm-provider", provider: "ollama", path: "fast" }, "Cross-provider fast fallback succeeded via Ollama");
         return { ...result, provider: result.provider as unknown as LLMProvider };
       } catch (err) {
+        opts.signal?.throwIfAborted();
         recordFailure("ollama");
         const msg = err instanceof Error ? err.message : String(err);
         logger.warn({ module: "llm-provider", provider: "ollama", path: "fast", err: msg.slice(0, 120) }, "Cross-provider fast fallback failed");
@@ -819,6 +857,7 @@ async function crossProviderFastFallback(
     }
   }
 
+  opts.signal?.throwIfAborted();
   throw new Error(
     `All LLM providers failed (fast path). Tried: ${triedProviders.join(" → ")}. ` +
       `NVIDIA error: ${nvidiaMsg.slice(0, 200)}`
@@ -859,11 +898,27 @@ export async function getLLM(): Promise<LLMProviderApi> {
         : m
     ),
   });
+  const complete = async (opts: LLMCompletionOptions, fn: (o: LLMCompletionOptions) => Promise<LLMCompletionResult>) => {
+    opts.signal?.throwIfAborted();
+    let active = true;
+    try {
+      const result = await fn(wrapMessages({
+        ...opts,
+        onToken: token => {
+          if (active && !opts.signal?.aborted) opts.onToken?.(token);
+        },
+      }));
+      opts.signal?.throwIfAborted();
+      return result;
+    } finally {
+      active = false;
+    }
+  };
   return {
     provider: "nvidia",
     smartModels,
-    fast: (opts) => nvidiaFast(wrapMessages(opts)),
-    smart: (opts) => nvidiaCompleteWithFallback(wrapMessages(opts), smartModels),
+    fast: opts => complete(opts, nvidiaFast),
+    smart: opts => complete(opts, o => nvidiaCompleteWithFallback(o, smartModels)),
   };
 }
 
@@ -906,3 +961,4 @@ export function getProviderDisplayInfo(provider: string): ProviderDisplayInfo {
       return { provider, displayName: provider, region: "unknown" };
   }
 }
+

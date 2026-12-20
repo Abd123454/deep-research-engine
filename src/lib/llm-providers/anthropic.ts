@@ -12,8 +12,8 @@ import type {
 } from "./types";
 import { env, envList } from "../env";
 import { logger } from "../logger";
+import { abortableDelay, withStreamReader } from "../abort-utils";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function isRetryable(msg: string): boolean {
   const m = msg.toLowerCase();
@@ -25,13 +25,19 @@ function isAuthError(msg: string): boolean {
   return m.includes("401") || m.includes("403") || m.includes("authentication_error");
 }
 
-async function withRetry<T>(fn: () => Promise<T>, retries = 1): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, retries = 1, signal?: AbortSignal): Promise<T> {
   let lastErr: unknown;
   for (let i = 0; i <= retries; i++) {
-    try { return await fn(); } catch (err) {
+    signal?.throwIfAborted();
+    try {
+      const result = await fn();
+      signal?.throwIfAborted();
+      return result;
+    } catch (err) {
+      signal?.throwIfAborted();
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (i < retries && isRetryable(msg)) { await sleep(1000); continue; }
+      if (i < retries && isRetryable(msg)) { await abortableDelay(1000, signal); continue; }
       break;
     }
   }
@@ -68,6 +74,7 @@ export class AnthropicProvider implements LLMProviderInterface {
     opts: LLMCompletionOptions,
     model: string
   ): Promise<LLMCompletionResult> {
+    opts.signal?.throwIfAborted();
     const apiKey = env("ANTHROPIC_API_KEY");
     if (!apiKey) throw new Error("ANTHROPIC_API_KEY is not set.");
 
@@ -79,6 +86,7 @@ export class AnthropicProvider implements LLMProviderInterface {
       temperature: opts.temperature ?? 0.4,
       system,
       messages,
+      stream: opts.stream ?? false,
     };
     if (opts.json) {
       body.messages = [...messages, { role: "user", content: "Respond with valid JSON only." }];
@@ -93,20 +101,24 @@ export class AnthropicProvider implements LLMProviderInterface {
         Accept: opts.stream ? "text/event-stream" : "application/json",
       },
       body: JSON.stringify(body),
+      signal: opts.signal,
     });
 
+    opts.signal?.throwIfAborted();
     if (!res.ok) {
       const text = await res.text().catch(() => "");
+      opts.signal?.throwIfAborted();
       throw new Error(`Anthropic error (${res.status}): ${text.slice(0, 300)}`);
     }
 
     if (opts.stream && res.body) {
       let fullContent = "";
-      const reader = res.body.getReader();
+      await withStreamReader(res.body, opts.signal, async reader => {
       const decoder = new TextDecoder();
       let buffer = "";
       for (;;) {
         const { done, value } = await reader.read();
+        opts.signal?.throwIfAborted();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
@@ -120,15 +132,19 @@ export class AnthropicProvider implements LLMProviderInterface {
               delta?: { text?: string };
             };
             if (chunk.type === "content_block_delta" && chunk.delta?.text) {
+              opts.signal?.throwIfAborted();
               fullContent += chunk.delta.text;
               opts.onToken?.(chunk.delta.text);
             }
           } catch (err) {
+            opts.signal?.throwIfAborted();
   Sentry.captureException(err);
 /* skip */ 
 }
         }
       }
+      });
+      opts.signal?.throwIfAborted();
       const tokens = Math.ceil(fullContent.length / 4);
       const cost = (tokens / 1_000_000) * this.costPer1MTokens.output;
       return { content: fullContent, tokensUsed: tokens, model, provider: "anthropic", cost };
@@ -138,6 +154,7 @@ export class AnthropicProvider implements LLMProviderInterface {
       content?: { type: string; text?: string }[];
       usage?: { input_tokens?: number; output_tokens?: number };
     };
+    opts.signal?.throwIfAborted();
     const content = data.content?.[0]?.text ?? "";
     const inputTokens = data.usage?.input_tokens ?? 0;
     const outputTokens = data.usage?.output_tokens ?? Math.ceil(content.length / 4);
@@ -151,9 +168,11 @@ export class AnthropicProvider implements LLMProviderInterface {
   async smart(opts: LLMCompletionOptions): Promise<LLMCompletionResult> {
     let lastErr: unknown;
     for (const model of this.models) {
+      opts.signal?.throwIfAborted();
       try {
-        return await withRetry(() => this.completeSingle(opts, model), 1);
+        return await withRetry(() => this.completeSingle(opts, model), 1, opts.signal);
       } catch (err) {
+        opts.signal?.throwIfAborted();
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
         if (isAuthError(msg)) throw new Error(`Anthropic API key invalid. Skipping fallback. Error: ${msg}`);
@@ -168,6 +187,7 @@ export class AnthropicProvider implements LLMProviderInterface {
 
   async fast(opts: LLMCompletionOptions): Promise<LLMCompletionResult> {
     const fastModel = env("ANTHROPIC_FAST_MODEL", this.models[this.models.length - 1] || "claude-3-5-haiku-20241022");
-    return withRetry(() => this.completeSingle(opts, fastModel), 3);
+    return withRetry(() => this.completeSingle(opts, fastModel), 3, opts.signal);
   }
 }
+

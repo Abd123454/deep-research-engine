@@ -29,6 +29,7 @@ export interface LLMToolCall {
 }
 
 export interface LLMCompletionOptions {
+  signal?: AbortSignal;
   messages: LLMMessage[];
   maxTokens?: number;
   temperature?: number;
@@ -55,3 +56,4 @@ export interface LLMProviderInterface {
   costPer1MTokens: { input: number; output: number };
   isAvailable(): boolean;
 }
+

@@ -128,13 +128,8 @@ export interface RunSwarmOptions {
    */
   userId?: string;
   /**
-   * Cooperative-cancellation signal. When the caller aborts (e.g. the
-   * HTTP client closed the SSE stream), the swarm checks `signal.aborted`
-   * between phases and short-circuits. The signal is also forwarded
-   * to LLM calls that opt into supporting it (currently none — the
-   * `LLMCompletionOptions` interface does not yet accept `signal` —
-   * but the field is plumbed through so future LLM provider changes
-   * can wire it up without touching the swarm layer again).
+   * Cancellation propagated into planning, workers, tools and synthesis.
    */
   signal?: AbortSignal;
 }
+

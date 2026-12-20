@@ -29,7 +29,8 @@
 import * as Sentry from "@sentry/nextjs";
 
 
-import { exec } from "child_process";
+import { exec, spawn } from "child_process";
+import { CleanupUncertainError } from "./abort-utils";
 import { promisify } from "util";
 import * as crypto from "crypto";
 import * as fs from "fs/promises";
@@ -37,6 +38,43 @@ import * as path from "path";
 import * as os from "os";
 
 const execAsync = promisify(exec);
+type DockerCommandOptions = { timeout: number; signal?: AbortSignal; killSignal?: string; maxBuffer?: number };
+function execFileAsync(_file: "docker", args: string[], opts: DockerCommandOptions): Promise<{ stdout: string; stderr: string }> {
+  opts.signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const child = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let failure: Error | undefined;
+    let killed = false;
+    const stop = (reason: Error) => {
+      failure ??= reason;
+      killed = true;
+      child.kill("SIGKILL");
+    };
+    const abort = () => stop(new Error("Docker command cancelled"));
+    const timer = setTimeout(() => stop(new Error("Docker command timed out")), opts.timeout);
+    opts.signal?.addEventListener("abort", abort, { once: true });
+    const append = (chunk: Buffer, output: "stdout" | "stderr") => {
+      if (failure) return;
+      if (output === "stdout") stdout += chunk.toString();
+      else stderr += chunk.toString();
+      if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > (opts.maxBuffer ?? 1024 * 1024)) {
+        stop(new Error("Docker command exceeded output limit"));
+      }
+    };
+    child.stdout.on("data", chunk => append(chunk, "stdout"));
+    child.stderr.on("data", chunk => append(chunk, "stderr"));
+    child.on("error", err => { failure ??= err; });
+    child.once("close", code => {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", abort);
+      if (failure || code !== 0) {
+        reject(Object.assign(failure ?? new Error("Docker command failed"), { stderr, code, killed }));
+      } else resolve({ stdout, stderr });
+    });
+  });
+}
 
 const TIMEOUT_MS = 10_000;
 const MEMORY_LIMIT = "256m";
@@ -51,8 +89,10 @@ export interface DockerCodeResult {
 
 export async function runCodeDocker(
   language: "python" | "javascript" | "typescript",
-  code: string
+  code: string,
+  signal?: AbortSignal,
 ): Promise<DockerCodeResult> {
+  if (signal) return runCancellableDocker(language, code, signal);
   const sessionId = crypto.randomUUID().slice(0, 8);
   const tempDir = path.join(os.tmpdir(), `sandbox-${sessionId}`);
 
@@ -192,12 +232,87 @@ export async function runCodeDocker(
   }
 }
 
-export async function isDockerAvailable(): Promise<boolean> {
+export async function isDockerAvailable(signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
   try {
-    await execAsync("docker info", { timeout: 3000 });
+    if (signal) await execFileAsync("docker", ["info"], { timeout: 3000, signal, killSignal: "SIGKILL" });
+    else await execAsync("docker info", { timeout: 3000 });
+    signal?.throwIfAborted();
     return true;
   } catch {
+    signal?.throwIfAborted();
     return false;
+  }
+}
+
+/**
+ * A cancellable sandbox never launches a container until create has settled.
+ * Cancel kills the attached CLI; rm -f then removes the actual container.
+ * Cleanup MUST NOT use the cancelled signal. No automatic image pulls.
+ */
+async function runCancellableDocker(
+  language: "python" | "javascript" | "typescript",
+  code: string,
+  signal: AbortSignal,
+): Promise<DockerCodeResult> {
+  signal.throwIfAborted();
+  const id = crypto.randomUUID();
+  const name = `quaesitor-sandbox-${id}`;
+  const dir = path.join(os.tmpdir(), name);
+  const filename = language === "python" ? "main.py" : language === "typescript" ? "main.ts" : "main.js";
+  const image = language === "python" ? "python:3.11-slim" : "node:20-slim";
+  const cmd = language === "python" ? ["python", filename] : language === "typescript" ? ["npx", "tsx", filename] : ["node", filename];
+  let createAttempted = false;
+  let createUncertain = false;
+  try {
+    await fs.mkdir(dir, { recursive: true });
+    signal.throwIfAborted();
+    await fs.writeFile(path.join(dir, filename), code, { signal });
+    signal.throwIfAborted();
+    createAttempted = true;
+    try {
+      // Don't interrupt create on parent cancellation: wait for the daemon's
+      // acknowledgement before removing it. A timed-out CLI is uncertain.
+      await execFileAsync("docker", [
+        "create", "--pull=never", "--name", name,
+        "--label", "quaesitor.swarm.ephemeral=true",
+        "--security-opt=no-new-privileges", "--cap-drop=ALL",
+        "--pids-limit=64", `--memory=${MEMORY_LIMIT}`,
+        `--memory-swap=${MEMORY_LIMIT}`, `--cpus=${CPU_LIMIT}`,
+        "--ulimit", "nofile=64:64", "--ulimit", "nproc=64:64",
+        "--init", "--network=none", "--read-only",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m", "--workdir", "/app",
+        "--user", "1000:1000", "-v", `${dir}:/app:ro`, image, ...cmd,
+      ], { timeout: 15_000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 });
+    } catch (err) {
+      if ((err as { killed?: boolean }).killed) createUncertain = true;
+      throw err;
+    }
+    signal.throwIfAborted();
+    const { stdout, stderr } = await execFileAsync("docker", ["start", "-a", name], {
+      timeout: TIMEOUT_MS, signal, killSignal: "SIGKILL", maxBuffer: 1024 * 1024,
+    });
+    signal.throwIfAborted();
+    return { stdout: stdout.slice(0, MAX_OUTPUT), stderr: stderr.slice(0, 5000), exitCode: 0 };
+  } catch (err) {
+    signal.throwIfAborted();
+    const error = err as { stderr?: string; message?: string; code?: number; killed?: boolean };
+    return { stdout: "", stderr: (error.stderr || error.message || "Execution failed").slice(0, 5000), exitCode: typeof error.code === "number" ? error.code : 1 };
+  } finally {
+    let cleanupFailed = createUncertain;
+    if (createAttempted) {
+      try {
+        await execFileAsync("docker", ["rm", "-f", name], {
+          timeout: 5000, killSignal: "SIGKILL",
+        });
+      } catch (err) {
+        const details = err as { stderr?: string };
+        if (!/No such container/i.test(details.stderr || "")) cleanupFailed = true;
+      }
+    }
+    try { await fs.rm(dir, { recursive: true, force: true }); }
+    catch { cleanupFailed = true; }
+    if (cleanupFailed) throw new CleanupUncertainError(`Sandbox cleanup not confirmed: ${name}`);
   }
 }
 
@@ -264,4 +379,5 @@ export async function runCodeSmart(
     provider: "none",
   };
 }
+
 

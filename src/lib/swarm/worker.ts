@@ -27,6 +27,7 @@
 // assignTask) lives in `swarm.ts` because it owns the process-local
 // subagent registry.
 
+import { abortableDelay, CleanupUncertainError } from "../abort-utils";
 import crypto from "crypto";
 import { getLLM, type LLMMessage } from "../llm-provider";
 import {
@@ -165,11 +166,15 @@ export function hashToolCall(call: ToolCall): string {
 export async function runWorker(
   subtask: Subtask,
   context: string,
-  emit: SwarmEventEmitter
+  emit: SwarmEventEmitter,
+  signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted();
   const agentId = subtask.id;
   const rolePrompt = ROLE_PROMPTS[subtask.role] || ROLE_PROMPTS.generalist;
-  const roleTools = ROLE_TOOLS[subtask.role] ?? [];
+  const roleTools = (ROLE_TOOLS[subtask.role] ?? []).filter(
+    tool => !signal || tool !== "device_control",
+  );
 
   // Kimi P1 (Trilogy lesson): filter the tool description to ONLY this
   // role's tools, so the model is not tempted to call tools it doesn't
@@ -187,6 +192,7 @@ export async function runWorker(
   ];
 
   const llm = await getLLM();
+  signal?.throwIfAborted();
 
   // Loop-degeneration tracker: maps hashToolCall(call) → count.
   // If any single (tool, params) tuple is attempted 3+ times, break.
@@ -209,24 +215,28 @@ export async function runWorker(
   const zaiDisabled =
     process.env.ZAI_DISABLED === "1" || process.env.ZAI_DISABLED === "true";
   const isTestEnv = process.env.NODE_ENV === "test";
-  const usingZai = !hasExternalProvider && !zaiDisabled && !isTestEnv;
+  const usingZai = !signal && !hasExternalProvider && !zaiDisabled && !isTestEnv;
   const maxIters = usingZai ? 5 : MAX_TOOL_ITERATIONS;
   const iterDelay = usingZai ? 1500 : 0;
   for (let iter = 0; iter < maxIters; iter++) {
     // P-ZAI: delay between ReAct iterations to avoid 429 rate limits.
-    if (iter > 0 && iterDelay > 0) {
-      await new Promise((r) => setTimeout(r, iterDelay));
-    }
+    signal?.throwIfAborted();
+    if (iter > 0 && iterDelay > 0) await abortableDelay(iterDelay, signal);
+    signal?.throwIfAborted();
+    let active = true;
     const result = await llm.smart({
+      signal,
       messages,
       maxTokens: 1500,
       temperature: 0.4,
       stream: true,
       onToken: (token: string) => {
+        if (!active || signal?.aborted) return;
         fullResponse += token;
         emit({ type: "agent_token", agentId, token });
       },
-    });
+    }).finally(() => { active = false; });
+    signal?.throwIfAborted();
 
     // Kimi P0-2: detect ALL tool calls in this assistant message and run
     // them in parallel. Filter to only the tools this role is allowed to
@@ -284,6 +294,7 @@ export async function runWorker(
       batchStart < allowedCalls.length;
       batchStart += MAX_PARALLEL_TOOL_CALLS
     ) {
+      signal?.throwIfAborted();
       const batch = allowedCalls.slice(batchStart, batchStart + MAX_PARALLEL_TOOL_CALLS);
 
       // Loop-degeneration check (per batch): if any call in THIS batch
@@ -309,18 +320,29 @@ export async function runWorker(
 
       // Emit tool-start events (one per call in this batch).
       for (const c of batch) {
+        signal?.throwIfAborted();
         emit({ type: "agent_tool", agentId, tool: c.tool, params: c.params });
       }
 
       // Kimi P0-2: run all tool calls in the batch in parallel via
       // Promise.all. Per-batch wall-clock latency drops by ~N× compared
       // to serial execution.
-      const batchResults = await Promise.all(
-        batch.map((c) => executeToolCall(c))
-      );
+      const settled = await Promise.allSettled(batch.map(async c => {
+        signal?.throwIfAborted();
+        return signal ? executeToolCall(c, signal) : executeToolCall(c);
+      }));
+      // Drain every sibling before returning, even when one rejects.
+      const uncertain = settled.find(r => r.status === "rejected" && r.reason instanceof CleanupUncertainError);
+      if (uncertain?.status === "rejected") throw uncertain.reason;
+      signal?.throwIfAborted();
+      const batchResults = settled.map(r => {
+        if (r.status === "rejected") throw r.reason;
+        return r.value;
+      });
 
       // Emit tool-result events + collect for the feedback message.
       for (let i = 0; i < batchResults.length; i++) {
+        signal?.throwIfAborted();
         const tr = batchResults[i]!;
         emit({
           type: "agent_result",
@@ -383,5 +405,7 @@ export async function runWorker(
   }
 
   // Hit iteration limit — return what we have.
+  signal?.throwIfAborted();
   return fullResponse || "(no output)";
 }
+

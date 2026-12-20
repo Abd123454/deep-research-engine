@@ -58,6 +58,7 @@
 // Original file was 742 lines; the worker + orchestrator extraction
 // brings this file to ~280 lines (a 62% reduction).
 
+import { createAbortScope, CleanupUncertainError } from "./abort-utils";
 import crypto from "crypto";
 import { logger } from "./logger";
 import { MAX_TOOL_ITERATIONS } from "./swarm-constants";
@@ -86,6 +87,7 @@ import {
   planSwarm,
   synthesizeSwarm,
   withTimeout,
+  PLAN_TIMEOUT_MS,
   WORKER_TIMEOUT_MS,
   SYNTH_TIMEOUT_MS,
 } from "./swarm/orchestrator";
@@ -170,13 +172,11 @@ export { MAX_TOOL_ITERATIONS };
  *      the parallel worker outputs into a single coherent answer.
  *      Emits `synth_start` + `synth_token` events.
  *
- * Cancellation: the caller's AbortSignal (in `opts.signal`) is
- * checked between phases. If aborted, the swarm short-circuits with
- * a synthetic "cancelled" error.
+ * Cancellation propagates through all phases. Active child operations drain
+ * before returning; queued workers never start after parent cancellation.
  *
- * Per-phase timeouts: workers cap at 90s each, synthesis at 120s.
- * A timeout is non-fatal — the affected phase returns an error
- * note in its output and the swarm continues with what it has.
+ * Planner: 60s; each worker: 180s; synthesis: 120s. A worker-local
+ * timeout yields an error note; planner/synthesis timeout fails the run.
  *
  * @param task  the user's task description.
  * @param emit  the SSE event emitter (called from inside the swarm).
@@ -192,111 +192,112 @@ export async function runSwarm(
   // can read userId/signal from the closure without threading them
   // through every internal call.
   const userId = opts?.userId;
-  const signal = opts?.signal;
-
-  // Cooperative-cancellation helper: if the caller's AbortSignal has
-  // fired, throw a synthetic "swarm cancelled" error so the current
-  // phase bails out cleanly. Called between phases (plan → workers,
-  // workers → synth) and once before each phase starts.
-  const assertNotCancelled = (phase: string) => {
-    if (signal?.aborted) {
-      throw new Error(`Swarm cancelled before ${phase} (caller aborted).`);
-    }
+  const root = createAbortScope(opts?.signal);
+  const signal = root.signal;
+  let fatal: CleanupUncertainError | undefined;
+  const emitEvent: SwarmEventEmitter = event => {
+    if (signal.aborted) return;
+    try { emit(event); } catch (err) { root.abort(err); }
   };
+  try {
+    // Preserve the parent reason, including cleanup failures.
+    const assertNotCancelled = (_phase: string) => {
+      if (fatal) throw fatal;
+      signal.throwIfAborted();
+    };
 
-  // Phase 1: Plan.
-  assertNotCancelled("plan");
-  const subtasks = await planSwarm(task);
-  const plan: SwarmPlan = { taskId: crypto.randomUUID(), task, subtasks };
-  emit({ type: "swarm_start", taskId: plan.taskId, plan });
+    // Phase 1: Plan.
+    assertNotCancelled("plan");
+    const subtasks = await withTimeout(
+      child => planSwarm(task, child), PLAN_TIMEOUT_MS, "Planner", signal,
+    );
+    assertNotCancelled("plan result");
+    const plan: SwarmPlan = { taskId: crypto.randomUUID(), task, subtasks };
+    emitEvent({ type: "swarm_start", taskId: plan.taskId, plan });
 
-  // P0-3: log the userId (when present) so swarm invocations are
-  // attributable in the audit trail. Falling back to "anonymous" for
-  // legacy callers (eval runner, tests) keeps the log line shape
-  // stable.
-  logger.debug(
-    { module: "swarm", taskId: plan.taskId, userId: userId ?? "anonymous", subtaskCount: subtasks.length },
-    "Swarm started"
-  );
+    // P0-3: log the userId (when present) so swarm invocations are
+    // attributable in the audit trail. Falling back to "anonymous" for
+    // legacy callers (eval runner, tests) keeps the log line shape
+    // stable.
+    logger.debug(
+      { module: "swarm", taskId: plan.taskId, userId: userId ?? "anonymous", subtaskCount: subtasks.length },
+      "Swarm started"
+    );
 
-  // Phase 2: Run workers with BOUNDED concurrency (was unbounded
-  // Promise.allSettled — 7b v5 audit fix). A plan that fans out to 6+
-  // workers would fire 6 simultaneous LLM calls, blowing the NVIDIA
-  // free-tier rate limit (3 concurrent). Cap at 3 to respect provider
-  // limits; workers run sequentially in groups of 3.
-  //
-  // P-ZAI: when the Z.AI in-process SDK is the active provider (no
-  // NVIDIA/OpenAI/Anthropic key set), reduce concurrency to 1 to avoid
-  // 429 rate-limit errors. The Z.AI SDK has a stricter rate limit than
-  // NVIDIA NIM and chokes on parallel requests.
-  //
-  // We use `runWithConcurrency` (Promise.all semantics under the hood)
-  // instead of `Promise.allSettled` because the mapper already wraps
-  // its body in try/catch — it never rejects, so allSettled's
-  // rejection-tolerance is unnecessary. The returned shape matches
-  // the previous `r.value` for fulfilled results.
-  assertNotCancelled("workers");
-  const hasExternalProvider =
-    !!process.env.NVIDIA_API_KEY ||
-    !!process.env.OPENAI_API_KEY ||
-    !!process.env.ANTHROPIC_API_KEY ||
-    !!process.env.OLLAMA_URL;
-  const zaiDisabled =
-    process.env.ZAI_DISABLED === "1" || process.env.ZAI_DISABLED === "true";
-  const isTestEnv = process.env.NODE_ENV === "test";
-  const usingZai = !hasExternalProvider && !zaiDisabled && !isTestEnv;
-  const swarmConcurrency = usingZai ? 1 : 3;
-  const workerResults = await runWithConcurrency(
-    subtasks,
-    async (subtask) => {
-      // P0-3: per-worker cancellation check. If the caller aborted
-      // mid-flight (e.g. user closed the SSE tab), skip workers that
-      // haven't started yet.
-      if (signal?.aborted) {
-        emit({ type: "agent_done", agentId: subtask.id, error: "cancelled" });
-        return {
-          role: subtask.role,
-          subtask: subtask.description,
-          output: "(agent skipped: swarm cancelled)",
-        };
-      }
-      emit({ type: "agent_start", agentId: subtask.id, role: subtask.role, task: subtask.description });
-      try {
-        const output = await withTimeout(
-          runWorker(subtask, task, emit),
-          WORKER_TIMEOUT_MS,
-          `Worker ${subtask.id} (${subtask.role})`
-        );
-        emit({ type: "agent_done", agentId: subtask.id });
-        return { role: subtask.role, subtask: subtask.description, output };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        emit({ type: "agent_done", agentId: subtask.id, error: msg });
-        return {
-          role: subtask.role,
-          subtask: subtask.description,
-          output: `(agent failed: ${msg})`,
-        };
-      }
-    },
-    swarmConcurrency,
-  );
+    // Phase 2: Run workers with BOUNDED concurrency (was unbounded
+    // Promise.allSettled — 7b v5 audit fix). A plan that fans out to 6+
+    // workers would fire 6 simultaneous LLM calls, blowing the NVIDIA
+    // free-tier rate limit (3 concurrent). Cap at 3 to respect provider
+    // limits; workers run sequentially in groups of 3.
+    //
+    assertNotCancelled("workers");
+    const swarmConcurrency = 3;
+    const workerResults = await runWithConcurrency(
+      subtasks,
+      async (subtask) => {
+        // P0-3: per-worker cancellation check. If the caller aborted
+        // mid-flight (e.g. user closed the SSE tab), skip workers that
+        // haven't started yet.
+        if (signal?.aborted) {
+          return {
+            role: subtask.role,
+            subtask: subtask.description,
+            output: "(agent skipped: swarm cancelled)",
+          };
+        }
+        try {
+          emitEvent({ type: "agent_start", agentId: subtask.id, role: subtask.role, task: subtask.description });
+          const output = await withTimeout(
+            child => runWorker(subtask, task, event => {
+              if (!child.aborted) emitEvent(event);
+            }, child),
+            WORKER_TIMEOUT_MS,
+            `Worker ${subtask.id} (${subtask.role})`,
+            signal
+          );
+          signal.throwIfAborted();
+          emitEvent({ type: "agent_done", agentId: subtask.id });
+          return { role: subtask.role, subtask: subtask.description, output };
+        } catch (err) {
+          if (err instanceof CleanupUncertainError) {
+            fatal = err;
+            root.abort(err);
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!signal.aborted) emitEvent({ type: "agent_done", agentId: subtask.id, error: msg });
+          return {
+            role: subtask.role,
+            subtask: subtask.description,
+            output: `(agent failed: ${msg})`,
+          };
+        }
+      },
+      swarmConcurrency,
+    );
 
-  // Collect results (including failures, which become error notes).
-  // workerResults already holds the fulfilled values (the mapper
-  // never rejects — see try/catch above).
-  const outputs = workerResults;
+    // Collect results (including failures, which become error notes).
+    // workerResults already holds the fulfilled values (the mapper
+    // never rejects — see try/catch above).
+    const outputs = workerResults;
 
-  // Phase 3: Synthesize (with timeout).
-  assertNotCancelled("synthesis");
-  const finalReport = await withTimeout(
-    synthesizeSwarm(task, outputs, emit),
-    SYNTH_TIMEOUT_MS,
-    "Synthesizer"
-  );
-  emit({ type: "swarm_done", finalReport });
+    // Phase 3: Synthesize (with timeout).
+    assertNotCancelled("synthesis");
+    const finalReport = await withTimeout(
+      child => synthesizeSwarm(task, outputs, event => {
+        if (!child.aborted) emitEvent(event);
+      }, child),
+      SYNTH_TIMEOUT_MS,
+      "Synthesizer",
+      signal
+    );
+    assertNotCancelled("completion");
+    emitEvent({ type: "swarm_done", finalReport });
+    assertNotCancelled("delivery");
 
-  return { plan, finalReport };
+    return { plan, finalReport };
+  } finally {
+    root.dispose();
+  }
 }
 
 // ---------- SSE serialization ----------
@@ -372,8 +373,10 @@ export function createSubagent(
 export async function assignTask(
   agentId: string,
   task: string,
-  emit?: SwarmEventEmitter
+  emit?: SwarmEventEmitter,
+  signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted();
   const agent = subagentRegistry.get(agentId);
   if (!agent) {
     throw new Error(
@@ -395,7 +398,9 @@ export async function assignTask(
   };
 
   const noopEmit: SwarmEventEmitter = () => {};
-  return runWorker(subtask, agent.systemPrompt, emit ?? noopEmit);
+  return withTimeout(child => runWorker(subtask, agent.systemPrompt, event => {
+    if (!child.aborted) (emit ?? noopEmit)(event);
+  }, child), WORKER_TIMEOUT_MS, `Subagent ${agentId}`, signal);
 }
 
 /** Look up a previously-created subagent by id. */
@@ -413,3 +418,4 @@ export function listSubagents(): Subagent[] {
 export function clearSubagents(): void {
   subagentRegistry.clear();
 }
+
