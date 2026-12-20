@@ -11,7 +11,7 @@
 //   - Server restart → completed/failed jobs survive (GET /api/research/status/[id] still works)
 //   - In-memory Map is still the source of truth for active jobs
 //
-// The DB stores: id, query, status, plan, report, sources, stats, createdAt, updatedAt.
+// The DB stores: id, owner, query, config, cancellation, status, results and timestamps.
 // Runtime fields (logs, thoughts, reportStream, etc.) are NOT persisted — they're
 import * as Sentry from "@sentry/nextjs";
 
@@ -89,18 +89,26 @@ export function persistJob(job: ResearchJob): void {
 
   try {
     db.prepare(
-      `INSERT OR REPLACE INTO research_jobs
-        (id, user_id, query, plan, report, sources, stats, verification_report, status, created_at, updated_at)
-       VALUES (@id, @userId, @query, @plan, @report, @sources, @stats, @verificationReport, @status, @createdAt, @updatedAt)`
+      `INSERT INTO research_jobs
+        (id, user_id, query, plan, report, sources, stats, verification_report, config, cancelled, error, status, created_at, updated_at)
+       VALUES (@id, @userId, @query, @plan, @report, @sources, @stats, @verificationReport, @config, @cancelled, @error, @status, @createdAt, @updatedAt)
+       ON CONFLICT(id) DO UPDATE SET
+        user_id=excluded.user_id, query=excluded.query, plan=excluded.plan, report=excluded.report,
+        sources=excluded.sources, stats=excluded.stats, verification_report=excluded.verification_report,
+        config=excluded.config, cancelled=excluded.cancelled, error=excluded.error,
+        status=excluded.status, updated_at=excluded.updated_at`
     ).run({
       id: job.id,
-      userId: "default",
+      userId: job.userId,
       query: job.query,
       plan: job.plan ? JSON.stringify(job.plan) : null,
       report: job.report || null,
       sources: job.sources.length > 0 ? JSON.stringify(job.sources.slice(0, 50)) : null,
       stats: JSON.stringify(job.stats),
       verificationReport: null,
+      config: JSON.stringify(job.config),
+      cancelled: job.cancelled ? 1 : 0,
+      error: job.error,
       status: job.status,
       createdAt: new Date(job.createdAt).toISOString(),
       updatedAt: new Date(job.updatedAt).toISOString(),
@@ -179,6 +187,13 @@ function recordToJob(row: Record<string, unknown>): ResearchJob {
   const updatedAt = row.updated_at ? new Date(String(row.updated_at)).getTime() : now;
   const status = String(row.status || "completed") as ResearchStatus;
 
+  let config: ResearchConfig = { query: String(row.query || ""), depth: "standard", numSubQueries: 5, maxLinksPerQuery: 5, pageReadConcurrency: 3, reportMaxTokens: 4000, retriever: "duckduckgo", llmProvider: "nvidia", enableMultiRound: true, numGapQueries: 3 } as ResearchConfig;
+  try {
+    if (row.config) config = { ...config, ...JSON.parse(String(row.config)), query: String(row.query || "") };
+  } catch {
+    logger.warn({ module: "research-store", jobId: String(row.id) }, "recordToJob: config JSON invalid; using defaults");
+  }
+
   return {
     id: String(row.id),
     query: String(row.query || ""),
@@ -190,7 +205,7 @@ function recordToJob(row: Record<string, unknown>): ResearchJob {
     // "default" — matches the legacy behavior and avoids serving cross-user
     // cached results.
     userId: row.user_id ? String(row.user_id) : "default",
-    config: { query: String(row.query || ""), depth: "standard", numSubQueries: 5, maxLinksPerQuery: 5, pageReadConcurrency: 3, reportMaxTokens: 4000, retriever: "duckduckgo", llmProvider: "nvidia", enableMultiRound: true, numGapQueries: 3 } as ResearchConfig,
+    config,
     plan,
     gapAnalysis: null,
     round2FollowUps: [],
@@ -201,9 +216,9 @@ function recordToJob(row: Record<string, unknown>): ResearchJob {
     thoughts: [],
     followUpQuestions: [],
     clarifyingQuestions: [],
-    error: null,
+    error: row.error ? String(row.error) : null,
     stats,
-    cancelled: false,
+    cancelled: Number(row.cancelled || 0) === 1,
     abortController: new AbortController(),
     reportStream: [],
     reportStreaming: false,
@@ -295,10 +310,11 @@ export function createJob(
  * 1. Check in-memory Map first (active jobs with full runtime state).
  * 2. If not found, check the DB (completed/failed jobs that survived a restart).
  */
-export function getJob(id: string): ResearchJob | undefined {
-  // 1. In-memory (fast path, full runtime state).
+export function getJob(id: string, ownerId?: string): ResearchJob | undefined {
+  // Keep runtime-only fields in memory but refresh persisted fields so the API
+  // process sees progress written by the separate BullMQ worker process.
   const memJob = getStore().get(id);
-  if (memJob) return memJob;
+  if (memJob && ownerId && memJob.userId !== ownerId) return undefined;
 
   // 2. DB (slow path, essential fields only).
   if (dbAvailable === false) return undefined;
@@ -307,11 +323,26 @@ export function getJob(id: string): ResearchJob | undefined {
 
   try {
     const row = db.prepare(
-      "SELECT * FROM research_jobs WHERE id = ?"
-    ).get(id) as Record<string, unknown> | undefined;
+      ownerId ? "SELECT * FROM research_jobs WHERE id = ? AND user_id = ?" : "SELECT * FROM research_jobs WHERE id = ?"
+    ).get(...(ownerId ? [id, ownerId] : [id])) as Record<string, unknown> | undefined;
 
     if (row) {
       const job = recordToJob(row);
+      if (memJob) {
+        memJob.status = job.status;
+        memJob.updatedAt = job.updatedAt;
+        memJob.plan = job.plan ?? memJob.plan;
+        memJob.report = job.report ?? memJob.report;
+        memJob.sources = job.sources.length ? job.sources : memJob.sources;
+        memJob.stats = job.stats;
+        memJob.cancelled = job.cancelled;
+        memJob.error = job.error;
+        if (job.finishedAt) memJob.finishedAt = job.finishedAt;
+        if (job.cancelled && !memJob.abortController.signal.aborted) {
+          memJob.abortController.abort(new Error(job.error || "Cancelled by user"));
+        }
+        return memJob;
+      }
       // Cache in memory so subsequent calls are fast.
       getStore().set(id, job);
       return job;
@@ -323,7 +354,37 @@ export function getJob(id: string): ResearchJob | undefined {
     );
   }
 
-  return undefined;
+  return memJob;
+}
+
+/** Refresh cross-process cancellation state from the shared SQLite database. */
+export function refreshJobCancellation(job: ResearchJob): boolean {
+  const db = getDb();
+  if (!db) return job.cancelled;
+  try {
+    const row = db.prepare("SELECT cancelled, status, error FROM research_jobs WHERE id = ? AND user_id = ?")
+      .get(job.id, job.userId) as { cancelled?: number; status?: string; error?: string | null } | undefined;
+    if (row?.cancelled === 1 && !job.cancelled) {
+      job.cancelled = true;
+      job.error = row.error || "Cancelled by user";
+      job.abortController.abort(new Error(job.error));
+    }
+    return job.cancelled;
+  } catch (err) {
+    logger.warn({ module: "research-store", jobId: job.id, err: err instanceof Error ? err.message : String(err) }, "Cancellation refresh failed");
+    return job.cancelled;
+  }
+}
+
+/** Persist a cancellation request so a separate BullMQ worker can observe it. */
+export function requestJobCancellation(job: ResearchJob, message = "Cancelled by user"): void {
+  job.cancelled = true;
+  job.error = message;
+  job.abortController.abort(new Error(message));
+  const db = getDb();
+  if (!db) return;
+  db.prepare("UPDATE research_jobs SET cancelled = 1, error = ?, status = 'failed', updated_at = ? WHERE id = ? AND user_id = ?")
+    .run(message, new Date().toISOString(), job.id, job.userId);
 }
 
 export function listJobs(): ResearchJob[] {
@@ -390,3 +451,4 @@ export function getActiveJobs(): ResearchJob[] {
     .filter((j) => ACTIVE_STATUSES.has(j.status))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
+

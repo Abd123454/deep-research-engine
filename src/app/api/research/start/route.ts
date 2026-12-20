@@ -13,7 +13,7 @@ import { requireAuth, getUserId } from "@/lib/auth";
 import { sanitizeQuery, sanitizeInput } from "@/lib/prompt-security";
 import { logger } from "@/lib/logger";
 import { logSensitiveAction } from "@/lib/audit";
-import { enqueueResearch, isQueueAvailable } from "@/lib/queue";
+import { enqueueResearch, isQueueAvailable, isResearchWorkerReady } from "@/lib/queue";
 import { getCachedResearch } from "@/lib/research-cache";
 import { persistJob } from "@/lib/research-store";
 import { checkLimit as checkPlanLimit } from "@/lib/plan-limits";
@@ -149,13 +149,14 @@ export async function POST(req: NextRequest) {
     });
 
     const job = createJob(cleanedQuery, config, clientIP, userId);
-    trackEvent("default", "research_started", { jobId: job.id, queryLength: cleanedQuery.length });
+    trackEvent(userId, "research_started", { jobId: job.id, queryLength: cleanedQuery.length });
 
     // If a pre-approved plan was provided (Plan Preview step), attach it
     // so the engine skips plan generation.
     if (body.plan) {
       job.plan = body.plan;
     }
+    persistJob(job);
 
     // ---------- Research result cache ----------
     // Before enqueuing/running, check if we already have a cached result for
@@ -175,7 +176,7 @@ export async function POST(req: NextRequest) {
         job.finishedAt = Date.now();
         job.updatedAt = Date.now();
         persistJob(job);
-        trackEvent("default", "research_cache_hit", { jobId: job.id });
+        trackEvent(userId, "research_cache_hit", { jobId: job.id });
         logger.info(
           { module: "research", jobId: job.id, cacheAgeMs: Date.now() - cached.cachedAt },
           "Research cache hit — returning cached result"
@@ -209,10 +210,18 @@ export async function POST(req: NextRequest) {
     // (~5-15 min for advanced depth) but works without external dependencies.
     if (isQueueAvailable()) {
       try {
-        await enqueueResearch(job.id, cleanedQuery, "default");
+        if (!(await isResearchWorkerReady())) {
+          job.status = "failed";
+          job.error = "Research worker is unavailable. Please retry shortly.";
+          job.finishedAt = Date.now();
+          job.updatedAt = Date.now();
+          persistJob(job);
+          return NextResponse.json({ ok: false, id: job.id, status: job.status, error: job.error }, { status: 503 });
+        }
+        await enqueueResearch(job.id, cleanedQuery, userId);
       } catch (err) {
-        // Enqueue failed (Redis down mid-request?) — fall back to inline
-        // so the user's request still completes.
+        // Do not start an untracked inline copy after queue failure. The
+        // durable job remains visible as failed and can be retried by the user.
         // P0-10: sanitize the error before logging — BullMQ/Redis
         // errors can include the connection URL with embedded
         // credentials.
@@ -220,12 +229,12 @@ export async function POST(req: NextRequest) {
           { module: "research", jobId: job.id, err: sanitizeError(err) },
           "enqueueResearch failed — falling back to inline execution"
         );
-        runResearch(job.id).catch((e: unknown) => {
-          logger.error(
-            { module: "research", jobId: job.id, err: sanitizeError(e) },
-            "runResearch threw"
-          );
-        });
+        job.status = "failed";
+        job.error = "Research queue unavailable. Please retry shortly.";
+        job.finishedAt = Date.now();
+        job.updatedAt = Date.now();
+        persistJob(job);
+        return NextResponse.json({ ok: false, id: job.id, status: job.status, error: job.error }, { status: 503 });
       }
     } else {
       logger.warn(
@@ -267,3 +276,4 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "Research start failed." }, { status: 500 });
   }
 }
+

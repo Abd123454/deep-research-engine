@@ -24,7 +24,7 @@
 
 import * as Sentry from "@sentry/nextjs";
 
-import { getJob } from "./research-store";
+import { getJob, refreshJobCancellation } from "./research-store";
 import { setCachedResearch } from "./research-cache";
 import { releaseConcurrency } from "./rate-limit";
 import { envInt } from "./env";
@@ -156,9 +156,14 @@ export async function runResearch(jobId: string): Promise<void> {
   // without this). 20 min > advanced depth (~15 min) to allow headroom.
   const SERVER_TIMEOUT_MS = 20 * 60 * 1000;
   const serverDeadline = job.startedAt + SERVER_TIMEOUT_MS;
+  const cancellationPoll = setInterval(() => {
+    refreshJobCancellation(job);
+  }, 500);
   const timeoutChecker = setInterval(() => {
     if (Date.now() > serverDeadline && job.status !== "completed" && job.status !== "failed") {
       job.error = `Server-side timeout: job exceeded ${SERVER_TIMEOUT_MS / 60000} minutes.`;
+      job.cancelled = true;
+      job.abortController.abort(new Error(job.error));
       setStatus(job, "failed");
       log(job, "error", "failed", job.error);
     }
@@ -167,6 +172,7 @@ export async function runResearch(jobId: string): Promise<void> {
   try {
     // Helper: throw if the user cancelled the job. Called before each stage.
     const checkCancelled = () => {
+      refreshJobCancellation(job);
       if (job.cancelled) {
         throw new Error("Cancelled by user");
       }
@@ -455,9 +461,9 @@ export async function runResearch(jobId: string): Promise<void> {
     // Don't overwrite the "Cancelled by user" error if the stop endpoint
     // already set it. The cancelled flag is the source of truth.
     if (job.cancelled) {
-      job.error = "Cancelled by user";
+      job.error = job.error || "Cancelled by user";
       setStatus(job, "failed");
-      log(job, "info", "failed", "Research cancelled by user.");
+      log(job, "info", "failed", `Research stopped: ${job.error}`);
     } else {
       job.error = msg;
       setStatus(job, "failed");
@@ -466,6 +472,7 @@ export async function runResearch(jobId: string): Promise<void> {
   } finally {
     // Stop the server-side timeout checker (otherwise it leaks as a dangling timer).
     clearInterval(timeoutChecker);
+    clearInterval(cancellationPoll);
     // Release the rate-limit concurrency slot for this client, whether the
     // job succeeded or failed. This prevents permanent concurrency exhaustion.
     if (job.clientIP) {
@@ -473,3 +480,4 @@ export async function runResearch(jobId: string): Promise<void> {
     }
   }
 }
+

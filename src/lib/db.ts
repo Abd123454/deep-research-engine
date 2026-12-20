@@ -127,6 +127,9 @@ function initSqliteSchema(db: SqliteDatabase): void {
       sources TEXT,
       stats TEXT,
       verification_report TEXT,
+      config TEXT,
+      cancelled INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
       status TEXT DEFAULT 'queued',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -233,6 +236,14 @@ function initSqliteSchema(db: SqliteDatabase): void {
     CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
     CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
   `);
+
+  // Keep this additive so existing research databases can be opened in place.
+  const researchColumns = new Set(
+    (db.pragma("table_info(research_jobs)") as Array<{ name: string }>).map((column) => column.name)
+  );
+  if (!researchColumns.has("config")) db.exec("ALTER TABLE research_jobs ADD COLUMN config TEXT");
+  if (!researchColumns.has("cancelled")) db.exec("ALTER TABLE research_jobs ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0");
+  if (!researchColumns.has("error")) db.exec("ALTER TABLE research_jobs ADD COLUMN error TEXT");
 }
 
 // Dynamic import for better-sqlite3 (native addon — can't be bundled).
@@ -291,3 +302,4 @@ export async function getPrismaDb(): Promise<PrismaClient | null> {
 export function isPostgresAvailable(): boolean {
   return (process.env.DATABASE_URL || "").startsWith("postgresql://");
 }
+

@@ -7,6 +7,9 @@ import { Queue, Worker } from "bullmq";
 import IORedis from "ioredis";
 import { logger } from "./logger";
 
+const RESEARCH_WORKER_HEARTBEAT_PREFIX = "quaesitor:worker:research";
+const RESEARCH_WORKER_HEARTBEAT_TTL_SECONDS = 15;
+
 let connection: IORedis | null = null;
 
 function getConnection(): IORedis | null {
@@ -27,6 +30,50 @@ function getConnection(): IORedis | null {
 
 export function isQueueAvailable(): boolean {
   return getConnection() !== null;
+}
+
+/** Worker heartbeats let the API reject a queued job when no consumer exists. */
+export async function markResearchWorkerReady(workerId: string): Promise<void> {
+  const conn = getConnection();
+  if (!conn) throw new Error("Redis is not configured for worker heartbeat");
+  await conn.set(
+    `${RESEARCH_WORKER_HEARTBEAT_PREFIX}:${workerId}`,
+    "ready",
+    "EX",
+    RESEARCH_WORKER_HEARTBEAT_TTL_SECONDS
+  );
+}
+
+export async function clearResearchWorkerReady(workerId: string): Promise<void> {
+  const conn = getConnection();
+  if (!conn) return;
+  await conn.del(`${RESEARCH_WORKER_HEARTBEAT_PREFIX}:${workerId}`);
+}
+
+export async function isResearchWorkerReady(): Promise<boolean> {
+  const conn = getConnection();
+  if (!conn) return false;
+  try {
+    let cursor = "0";
+    do {
+      const [next, keys] = await conn.scan(
+        cursor,
+        "MATCH",
+        `${RESEARCH_WORKER_HEARTBEAT_PREFIX}:*`,
+        "COUNT",
+        "20"
+      );
+      if (keys.length > 0) return true;
+      cursor = next;
+    } while (cursor !== "0");
+    return false;
+  } catch (err) {
+    logger.warn(
+      { module: "queue", err: err instanceof Error ? err.message : String(err) },
+      "Worker readiness check failed"
+    );
+    return false;
+  }
 }
 
 // ---------- Queues ----------
@@ -100,6 +147,7 @@ export async function enqueueResearch(
     "research",
     { jobId, query, userId },
     {
+      jobId,
       attempts: 3,
       backoff: { type: "exponential", delay: 5000 },
       removeOnComplete: 100,
@@ -191,3 +239,4 @@ export async function closeQueues(): Promise<void> {
   await memoryQueue?.close();
   await connection?.quit();
 }
+

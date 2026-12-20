@@ -42,7 +42,8 @@ ENV HOSTNAME=0.0.0.0
 
 # Run as non-root user for security.
 RUN addgroup --system --gid 1001 nodejs && \
-    adduser --system --uid 1001 nextjs
+    adduser --system --uid 1001 nextjs && \
+    mkdir -p /app/data && chown nextjs:nodejs /app/data
 USER nextjs
 
 # Copy the standalone build + static assets + public.
@@ -53,3 +54,22 @@ COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 EXPOSE 3000
 
 CMD ["node", "server.js"]
+
+# ---------- Stage 4: BullMQ worker ----------
+# Keep the worker in a separate process so research jobs survive web requests
+# and the event loop stays responsive. This target intentionally includes only
+# the server-side source and dependencies required by worker.ts.
+FROM node:22-slim AS worker
+WORKDIR /app
+RUN npm install -g bun && \
+    addgroup --system --gid 1001 nodejs && \
+    adduser --system --uid 1001 nextjs && \
+    mkdir -p /app/data && chown nextjs:nodejs /app/data
+COPY --from=deps --chown=nextjs:nodejs /app/node_modules ./node_modules
+COPY --from=builder --chown=nextjs:nodejs /app/src ./src
+COPY --from=builder --chown=nextjs:nodejs /app/generated ./generated
+COPY --from=builder --chown=nextjs:nodejs /app/worker.ts ./worker.ts
+ENV NODE_ENV=production
+USER nextjs
+CMD ["bun", "run", "worker.ts"]
+

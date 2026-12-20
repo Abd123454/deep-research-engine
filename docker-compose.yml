@@ -14,12 +14,16 @@
 
 services:
   deep-research:
-    build: .
+    build:
+      context: .
+      target: runner
     container_name: deep-research
     ports:
       - "3000:3000"
     env_file:
       - .env
+    volumes:
+      - research_data:/app/data
     environment:
       - NODE_ENV=production
       - DATABASE_URL=postgresql://deepresearch:${POSTGRES_PASSWORD:-deepresearch}@postgres:5432/deepresearch
@@ -28,7 +32,7 @@ services:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
     # --- Security hardening ---
     # no-new-privileges: the process cannot escalate capabilities via
@@ -89,12 +93,49 @@ services:
     # any deploy that exposes Redis to other hosts. The 127.0.0.1 bind
     # already prevents remote access; the password is defense-in-depth.
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-}", "--bind", "0.0.0.0"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: unless-stopped
+
+  research-worker:
+    build:
+      context: .
+      target: worker
+    container_name: deep-research-worker
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=postgresql://deepresearch:${POSTGRES_PASSWORD:-deepresearch}@postgres:5432/deepresearch
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - RESEARCH_CONCURRENCY=${RESEARCH_CONCURRENCY:-3}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - research_data:/app/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
 
 volumes:
   postgres_data:
   redis_data:
+  research_data:
+
