@@ -70,7 +70,6 @@ RUN npm install -g bun && \
     mkdir -p /app/data && chown nextjs:nodejs /app/data
 COPY --from=deps --chown=nextjs:nodejs /app/node_modules ./node_modules
 COPY --from=builder --chown=nextjs:nodejs /app/src ./src
-COPY --from=builder --chown=nextjs:nodejs /app/generated ./generated
 COPY --from=builder --chown=nextjs:nodejs /app/worker.ts ./worker.ts
 ENV NODE_ENV=production
 USER nextjs
