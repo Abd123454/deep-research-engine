@@ -778,7 +778,6 @@ async function crossProviderFastFallback(
         return { ...result, provider: result.provider as unknown as LLMProvider };
       }
     } catch (err) {
-      opts.signal?.throwIfAborted();
       recordFailure("zai");
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ module: "llm-provider", provider: "zai", path: "fast", err: msg.slice(0, 120) }, "Cross-provider fast fallback failed");
