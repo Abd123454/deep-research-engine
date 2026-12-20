@@ -36,7 +36,12 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body
-        className="antialiased bg-background text-foreground"\n        style={{\n          "--font-display": "Georgia, serif",\n          "--font-body": "system-ui, sans-serif",\n          "--font-mono": "ui-monospace, monospace",\n        } as React.CSSProperties}
+        className="antialiased bg-background text-foreground"
+        style={{
+          "--font-display": "Georgia, serif",
+          "--font-body": "system-ui, sans-serif",
+          "--font-mono": "ui-monospace, monospace",
+        } as React.CSSProperties}
       >
         <ThemeProvider
           attribute="class"
