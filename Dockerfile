@@ -15,6 +15,9 @@ RUN npm install -g bun
 
 # Copy lockfile + package.json only (cache layer).
 COPY package.json bun.lock* ./
+# Prisma postinstall needs its schema/config even in this dependency-only stage.
+COPY prisma ./prisma
+COPY prisma.config.ts ./prisma.config.ts
 RUN bun install --frozen-lockfile
 
 # ---------- Stage 2: build ----------
