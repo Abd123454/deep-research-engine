@@ -28,7 +28,7 @@ vi.mock("../db", () => ({
           } else if (sql.includes("UPDATE autonomy_goals SET title")) {
             const [title, instruction, interval, status, updated, id, userId] = args;
             const row = state.goals.get(String(id));
-            if (row?.user_id === userId) Object.assign(row, { title, instruction, interval_minutes: interval, status, updated_at: updated });
+            if (row && row.user_id === userId) Object.assign(row, { title, instruction, interval_minutes: interval, status, updated_at: updated });
           } else if (sql.includes("DELETE FROM autonomy_goals")) {
             const [id, userId] = args;
             const row = state.goals.get(String(id));
