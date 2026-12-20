@@ -76,12 +76,12 @@ export async function recallRelevantMemories(
           SELECT id, type, content, confidence, created_at, last_accessed, access_count,
                  1 - (embedding <=> ${vectorStr}::vector) as similarity
           FROM long_term_memories
-          WHERE user_id = ${uid}
+          WHERE user_id = ${uid} AND embedding IS NOT NULL
           ORDER BY embedding <=> ${vectorStr}::vector
           LIMIT ${limit}
         `;
 
-        const results = (memories as RawVectorSearchRow[]).map((m) => {
+        const vectorResults = (memories as RawVectorSearchRow[]).map((m) => {
           const recency = recencyBoost(m.created_at);
           const access = accessBoost(m.access_count || 0);
           return {
@@ -95,6 +95,38 @@ export async function recallRelevantMemories(
             lastAccessed: m.last_accessed instanceof Date ? m.last_accessed.toISOString() : null,
           };
         });
+
+        // Include keyword matches so manually corrected memories with an invalidated
+        // embedding remain recallable. Every query is still scoped to the authenticated user.
+        const keywords = query.toLowerCase().split(/\\s+/).filter((word) => word.length > 3).slice(0, 5);
+        const textRows = keywords.length > 0
+          ? await prisma.longTermMemory.findMany({
+              where: {
+                userId: uid,
+                OR: keywords.map((word) => ({ content: { contains: word, mode: "insensitive" } })),
+              },
+              orderBy: { createdAt: "desc" },
+              take: limit,
+            })
+          : [];
+        const textResults = textRows.map((m) => {
+          const matched = keywords.filter((word) => m.content.toLowerCase().includes(word)).length;
+          const similarity = matched / Math.max(1, keywords.length);
+          const recency = recencyBoost(m.createdAt);
+          const access = accessBoost(m.accessCount || 0);
+          return {
+            id: m.id,
+            type: m.type,
+            content: m.content,
+            confidence: m.confidence,
+            similarity,
+            score: similarity * recency * access * 0.6,
+            createdAt: m.createdAt?.toISOString?.() || String(m.createdAt),
+            lastAccessed: m.lastAccessed?.toISOString?.() || null,
+          };
+        });
+        const resultById = new Map([...textResults, ...vectorResults].map((item) => [item.id, item]));
+        const results = [...resultById.values()].sort((a, b) => b.score - a.score).slice(0, limit);
 
         // PERFORMANCE: was N+1 — one `prisma.longTermMemory.update` per
         // recalled memory inside a sequential await loop. Now batched
