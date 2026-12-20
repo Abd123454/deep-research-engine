@@ -108,7 +108,14 @@ export function failAutonomyRun(runId: string, error: string): void {
 }
 
 export function listAutonomyRuns(userId: string, limit = 50): Record<string, unknown>[] {
-  return getDb().prepare(`SELECT r.*,g.title AS goal_title,j.status AS research_status,j.report AS report
+  return getDb().prepare(`SELECT r.id,r.user_id,r.goal_id,r.research_job_id,r.error,r.started_at,
+      CASE
+        WHEN r.status = 'failed' OR j.status = 'failed' THEN 'failed'
+        WHEN j.status = 'completed' THEN 'completed'
+        ELSE r.status
+      END AS status,
+      CASE WHEN j.status IN ('completed','failed') THEN j.updated_at ELSE r.finished_at END AS finished_at,
+      g.title AS goal_title,j.status AS research_status,j.report AS report
     FROM autonomy_runs r LEFT JOIN autonomy_goals g ON g.id=r.goal_id
     LEFT JOIN research_jobs j ON j.id=r.research_job_id AND j.user_id=r.user_id
     WHERE r.user_id=? ORDER BY r.started_at DESC LIMIT ?`).all(userId, Math.max(1, Math.min(100, limit))) as Record<string, unknown>[];

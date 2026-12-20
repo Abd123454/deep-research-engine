@@ -4,6 +4,7 @@ const state = vi.hoisted(() => ({
   settings: new Map<string, Record<string, unknown>>(),
   goals: new Map<string, Record<string, unknown>>(),
   runs: new Map<string, Record<string, unknown>>(),
+  researchJobs: new Map<string, Record<string, unknown>>(),
 }));
 
 vi.mock("../db", () => ({
@@ -70,6 +71,20 @@ vi.mock("../db", () => ({
             return [...state.goals.values()].filter(g => g.status === "active" && String(g.next_run_at) <= timestamp && state.settings.get(String(g.user_id))?.enabled === 1);
           }
           if (sql.includes("SELECT * FROM autonomy_goals WHERE user_id")) return [...state.goals.values()].filter(g => g.user_id === args[0]);
+          if (sql.includes("FROM autonomy_runs r LEFT JOIN")) {
+            const [userId] = args;
+            return [...state.runs.values()].filter(r => r.user_id === userId).map(r => {
+              const job = state.researchJobs.get(String(r.research_job_id));
+              const researchStatus = job?.status;
+              return {
+                ...r,
+                research_status: researchStatus,
+                report: job?.report,
+                status: r.status === "failed" || researchStatus === "failed" ? "failed" : researchStatus === "completed" ? "completed" : r.status,
+                finished_at: researchStatus === "completed" || researchStatus === "failed" ? job?.updated_at : r.finished_at,
+              };
+            });
+          }
           return [];
         },
       };
@@ -81,10 +96,10 @@ vi.mock("../db", () => ({
   }),
 }));
 
-import { claimDueAutonomyRuns, createAutonomyGoal, getAutonomySettings, updateAutonomySettings } from "../autonomy-store";
+import { claimDueAutonomyRuns, createAutonomyGoal, getAutonomySettings, listAutonomyRuns, linkAutonomyResearch, updateAutonomySettings } from "../autonomy-store";
 
 describe("autonomous goal scheduler safeguards", () => {
-  beforeEach(() => { state.settings.clear(); state.goals.clear(); state.runs.clear(); });
+  beforeEach(() => { state.settings.clear(); state.goals.clear(); state.runs.clear(); state.researchJobs.clear(); });
 
   it("does not schedule a user's goals until autonomy is explicitly enabled", () => {
     const goal = createAutonomyGoal("user-a", "Study systems", "Research weekly topics and summarize progress", 60);
@@ -101,6 +116,20 @@ describe("autonomous goal scheduler safeguards", () => {
     expect(claimed).toHaveLength(1);
     expect([first.id, second.id]).toContain(claimed[0]?.goal.id);
     expect(state.runs.size).toBe(1);
+  });
+
+  it("reflects the linked research job's final state in the autonomy run history", () => {
+    const goal = createAutonomyGoal("user-a", "Daily research", "Summarize one topic", 60);
+    const [claimed] = claimDueAutonomyRuns(new Date("2099-01-01T00:00:00.000Z"));
+    expect(claimed?.goal.id).toBe(goal.id);
+    linkAutonomyResearch(claimed!.runId, "job-1");
+    state.researchJobs.set("job-1", { status: "completed", report: "Done", updated_at: "2099-01-01T01:00:00.000Z" });
+
+    expect(listAutonomyRuns("user-a")[0]).toMatchObject({
+      status: "completed",
+      report: "Done",
+      finished_at: "2099-01-01T01:00:00.000Z",
+    });
   });
 
   it("keeps settings isolated by user", () => {
