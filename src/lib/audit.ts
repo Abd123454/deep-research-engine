@@ -68,6 +68,7 @@ export const SENSITIVE_ACTIONS = {
   // is for the narrower `/api/memory/export` endpoint that exports ONLY
   // the user's long-term memories + embeddings + access metadata.
   "memory.export": "memory",
+  "memory.delete": "memory",
   // RBAC — multi-tenant workspace membership lifecycle. Every create /
   // invite / remove is auditable so a workspace admin's invite/remove
   // history can be reconstructed from the audit trail. The workspace
