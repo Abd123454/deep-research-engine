@@ -68,6 +68,7 @@ function getSqlitePath(): string {
 }
 
 function initSqliteSchema(db: SqliteDatabase): void {
+  db.pragma("busy_timeout = 5000");
   db.pragma("journal_mode = WAL");
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -238,12 +239,17 @@ function initSqliteSchema(db: SqliteDatabase): void {
   `);
 
   // Keep this additive so existing research databases can be opened in place.
-  const researchColumns = new Set(
-    (db.pragma("table_info(research_jobs)") as Array<{ name: string }>).map((column) => column.name)
-  );
-  if (!researchColumns.has("config")) db.exec("ALTER TABLE research_jobs ADD COLUMN config TEXT");
-  if (!researchColumns.has("cancelled")) db.exec("ALTER TABLE research_jobs ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0");
-  if (!researchColumns.has("error")) db.exec("ALTER TABLE research_jobs ADD COLUMN error TEXT");
+  // App and worker may initialize simultaneously on a cold deployment.
+  // Serialize the additive migration and re-read schema after acquiring the
+  // write lock so both processes can safely open the same shared file.
+  db.transaction(() => {
+    const researchColumns = new Set(
+      (db.pragma("table_info(research_jobs)") as Array<{ name: string }>).map((column) => column.name)
+    );
+    if (!researchColumns.has("config")) db.exec("ALTER TABLE research_jobs ADD COLUMN config TEXT");
+    if (!researchColumns.has("cancelled")) db.exec("ALTER TABLE research_jobs ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0");
+    if (!researchColumns.has("error")) db.exec("ALTER TABLE research_jobs ADD COLUMN error TEXT");
+  }).immediate();
 }
 
 // Dynamic import for better-sqlite3 (native addon — can't be bundled).
