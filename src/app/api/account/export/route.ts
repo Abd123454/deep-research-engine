@@ -1,3 +1,4 @@
+import { listPersonalMemories } from "@/lib/memory-lifecycle";
 // GET /api/account/export — GDPR Article 20 "Right to data portability".
 //
 // Exports ALL data associated with the current user as a JSON download.
@@ -36,7 +37,6 @@ import { decryptCredentials, maskCredentials } from "@/lib/credentials";
 import type {
   ConversationRow,
   MessageRow,
-  LongTermMemoryRow,
   ResearchJobRow,
   DocumentRow,
   UserPreferenceRow,
@@ -83,7 +83,8 @@ export async function GET(req: NextRequest) {
   if (isPostgresAvailable()) {
     try {
       const prisma = await getPrismaDb();
-      if (prisma) {
+      if (!prisma) throw new Error("Account storage unavailable.");
+      {
         const [
           conversations,
           memories,
@@ -98,7 +99,7 @@ export async function GET(req: NextRequest) {
             where: { userId },
             include: { messages: { orderBy: { createdAt: "asc" } } },
           }),
-          prisma.longTermMemory.findMany({ where: { userId } }),
+          listPersonalMemories(userId),
           prisma.researchJobRecord.findMany({ where: { userId } }),
           prisma.documentRecord.findMany({ where: { userId } }),
           prisma.project.findMany({
@@ -208,10 +209,7 @@ export async function GET(req: NextRequest) {
           ...convIds
         )
       : [];
-    const memories = all<LongTermMemoryRow>(
-      "SELECT * FROM long_term_memories WHERE user_id = ? ORDER BY created_at ASC",
-      userId
-    );
+    const memories = await listPersonalMemories(userId);
     const researchJobs = all<ResearchJobRow>(
       "SELECT * FROM research_jobs WHERE user_id = ? ORDER BY created_at ASC",
       userId
