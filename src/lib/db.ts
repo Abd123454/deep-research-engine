@@ -16,6 +16,7 @@ import path from "path";
 import fs from "fs";
 import type { PrismaClient } from "../generated/prisma/client";
 import { logger } from "./logger";
+import { migrateMemorySqlite } from "./memory-schema";
 
 // ---------- Type exports ----------
 // The Prisma client is only imported when Postgres is available.
@@ -281,6 +282,7 @@ function initSqliteSchema(db: SqliteDatabase): void {
     if (!researchColumns.has("cancelled")) db.exec("ALTER TABLE research_jobs ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0");
     if (!researchColumns.has("error")) db.exec("ALTER TABLE research_jobs ADD COLUMN error TEXT");
   }).immediate();
+  migrateMemorySqlite(db);
 }
 
 // Dynamic import for better-sqlite3 (native addon — can't be bundled).
