@@ -175,6 +175,46 @@ function initSqliteSchema(db: SqliteDatabase): void {
     );
     CREATE INDEX IF NOT EXISTS idx_autonomy_runs_user_time ON autonomy_runs(user_id, started_at DESC);
 
+    -- Local, opt-in calendar source for the first proactive reminder path.
+    -- It is not an OAuth connector and never sends a message to an external provider.
+    CREATE TABLE IF NOT EXISTS autonomy_event_sources (
+      user_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY(user_id, source_id)
+    );
+    CREATE TABLE IF NOT EXISTS calendar_event_inbox (
+      user_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      event_version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      starts_at TEXT NOT NULL,
+      event_status TEXT NOT NULL CHECK(event_status IN ('confirmed','cancelled')),
+      observed_at TEXT NOT NULL,
+      processed_version INTEGER NOT NULL DEFAULT 0,
+      decision_reason TEXT,
+      PRIMARY KEY(user_id, source_id, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_calendar_inbox_pending ON calendar_event_inbox(user_id, processed_version, event_version);
+    CREATE TABLE IF NOT EXISTS internal_reminders (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      event_version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      starts_at TEXT NOT NULL,
+      remind_at TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('scheduled','cancelled','expired')),
+      decision_reason TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, source_id, event_id)
+    );
+
     CREATE TABLE IF NOT EXISTS documents (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,

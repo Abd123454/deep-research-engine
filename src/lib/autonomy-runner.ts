@@ -4,10 +4,16 @@ import { enqueueResearch, isQueueAvailable } from "./queue";
 import { claimDueAutonomyRuns, failAutonomyRun, linkAutonomyResearch } from "./autonomy-store";
 import { logger } from "./logger";
 import { sanitizeError } from "./sanitize-error";
+import { processCalendarReminders } from "./proactive-reminders";
+import { pollCalendarReadConnectors } from "./calendar-connectors";
 
 /** Turn due user goals into ordinary, auditable research jobs. */
 export async function runAutonomyPulse(): Promise<void> {
   if (!isQueueAvailable()) throw new Error("Autonomy requires Redis and the BullMQ research worker");
+  // The first personal action is local and idempotent. It runs in the same
+  // background pulse, without opening chat or calling an external provider.
+  await pollCalendarReadConnectors();
+  processCalendarReminders();
   const due = claimDueAutonomyRuns();
   for (const item of due) {
     let createdJobId: string | undefined;
