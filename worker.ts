@@ -12,6 +12,7 @@ import {
   markResearchWorkerReady,
   scheduleAutonomyPulses,
 } from "./src/lib/queue";
+import { sweepExpiredPersonalMemories } from "./src/lib/memory-lifecycle";
 import { logger } from "./src/lib/logger";
 
 logger.info("Starting BullMQ workers...");
@@ -24,6 +25,14 @@ if (!researchWorker && !emailWorker && !memoryWorker && !autonomyWorker) {
 const workerId = `${process.env.HOSTNAME || "worker"}:${process.pid}`;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 let stopping = false;
+let memorySweep: Promise<void> | undefined;
+const sweep = () => {
+  if (!memorySweep) memorySweep = sweepExpiredPersonalMemories().catch(() => {
+    logger.warn("Personal memory retention sweep failed");
+  }).finally(() => { memorySweep = undefined; });
+};
+const retentionTimer = setInterval(sweep, 60_000);
+sweep();
 
 try {
   await Promise.all(
@@ -51,6 +60,8 @@ async function shutdown(signal: string) {
   stopping = true;
   logger.info({ signal }, "Shutting down workers...");
   if (heartbeat) clearInterval(heartbeat);
+  clearInterval(retentionTimer);
+  await memorySweep;
   try {
     if (researchWorker) await clearResearchWorkerReady(workerId);
     await Promise.all([
