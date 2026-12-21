@@ -44,10 +44,11 @@ describe("personal memory lifecycle on real SQLite", () => {
   it("allows the same fact to be re-confirmed after its validity expires", async () => {
     const row = await create("Lives in Amman", "location.city");
     state.db.prepare("UPDATE long_term_memories SET valid_until=? WHERE id=?").run("2000-01-01T00:00:00.000Z", row.id);
-    const result = await writePersonalMemories("alice", [{ ...personal("Lives in Amman", "location.city"), validUntil: "2099-01-01T00:00:00.000Z" }], "manual");
+    const validUntil = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const result = await writePersonalMemories("alice", [{ ...personal("Lives in Amman", "location.city"), validUntil, retentionDays: 90 }], "manual");
     expect(result.stored).toBe(1);
     expect(await recallPersonalMemories("alice", "Amman", 5)).toHaveLength(1);
-    expect((await recallPersonalMemories("alice", "Amman", 5))[0].validUntil).toBe("2099-01-01T00:00:00.000Z");
+    expect((await recallPersonalMemories("alice", "Amman", 5))[0].validUntil).toBe(validUntil);
   });
   it("blocks inconsistent claim keys until explicit resolution; no cross-owner deletion", async () => {
     const a = await create("Lives in Amman","location.city");
