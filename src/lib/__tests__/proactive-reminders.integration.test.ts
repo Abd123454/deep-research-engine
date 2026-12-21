@@ -170,4 +170,14 @@ describe("proactive synthetic calendar to internal reminder path", () => {
       { sourceId: "campus-test", userId: "alice" }, "Calendar connector poll failed",
     );
   });
+
+  it("lists reminders only for their owner", () => {
+    state.db.prepare("INSERT INTO autonomy_settings(user_id,enabled) VALUES('bob',1)").run();
+    setCalendarSourceAuthorization("bob", "campus-test", true);
+    ingestCalendarEvent(event(1), now.toISOString());
+    ingestCalendarEvent({ ...event(1), userId: "bob", title: "Private exam" }, now.toISOString());
+    processCalendarReminders(now);
+    expect(listInternalReminders("alice")).toMatchObject([{ user_id: "alice", title: "Software engineering lecture" }]);
+    expect(listInternalReminders("bob")).toMatchObject([{ user_id: "bob", title: "Private exam" }]);
+  });
 });

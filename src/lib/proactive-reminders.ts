@@ -167,7 +167,9 @@ export function processCalendarReminders(now = new Date()): { created: number; u
   }).immediate();
 }
 
-export function listInternalReminders(userId: string): Array<Record<string, unknown>> {
+export function listInternalReminders(userId: string, limit = 100): Array<Record<string, unknown>> {
+  const safeLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 100)) : 100;
   return getDb().prepare(`SELECT id,user_id,source_id,event_id,event_version,title,starts_at,remind_at,status,decision_reason,created_at,updated_at
-    FROM internal_reminders WHERE user_id=? ORDER BY starts_at ASC`).all(userId) as Array<Record<string, unknown>>;
+    FROM internal_reminders WHERE user_id=?
+    ORDER BY CASE WHEN status='scheduled' THEN 0 ELSE 1 END, starts_at ASC LIMIT ?`).all(userId, safeLimit) as Array<Record<string, unknown>>;
 }

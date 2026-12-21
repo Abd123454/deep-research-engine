@@ -7,6 +7,7 @@ import { ArrowLeft, LoaderCircle, Pause, Play, Plus, Trash2 } from "lucide-react
 type Settings = { enabled: boolean; maxRunsPerDay: number };
 type Goal = { id: string; title: string; instruction: string; intervalMinutes: number; status: "active" | "paused" | "completed"; nextRunAt: string };
 type Run = { id: string; status: string; goal_title?: string; report?: string | null; error?: string | null; started_at: string; finished_at?: string | null };
+type Reminder = { id: string; title: string; starts_at: string; remind_at: string; status: string };
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
@@ -25,6 +26,7 @@ export default function AutonomyPage() {
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [goals, setGoals] = React.useState<Goal[]>([]);
   const [runs, setRuns] = React.useState<Run[]>([]);
+  const [reminders, setReminders] = React.useState<Reminder[]>([]);
   const [title, setTitle] = React.useState("");
   const [instruction, setInstruction] = React.useState("");
   const [intervalMinutes, setIntervalMinutes] = React.useState(1440);
@@ -34,14 +36,16 @@ export default function AutonomyPage() {
 
   const refresh = React.useCallback(async () => {
     try {
-      const [settingsResponse, goalsResponse, runsResponse] = await Promise.all([
+      const [settingsResponse, goalsResponse, runsResponse, remindersResponse] = await Promise.all([
         request<{ settings: Settings }>("/api/autonomy/settings"),
         request<{ goals: Goal[] }>("/api/autonomy/goals"),
         request<{ runs: Run[] }>("/api/autonomy/runs?limit=20"),
+        request<{ reminders: Reminder[] }>("/api/autonomy/reminders"),
       ]);
       setSettings(settingsResponse.settings);
       setGoals(goalsResponse.goals);
       setRuns(runsResponse.runs);
+      setReminders(remindersResponse.reminders);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "تعذر تحميل بيانات الوكيل.");
@@ -152,6 +156,16 @@ export default function AutonomyPage() {
                 <button disabled={busy} onClick={() => void deleteGoal(goal)} className="rounded-lg border border-red-200 p-2 text-red-700 disabled:opacity-40" aria-label="حذف الهدف"><Trash2 className="h-4 w-4" /></button>
               </div>
             </div>
+          </article>)}
+        </section>
+
+        <section className="space-y-3">
+          <h2 className="text-lg font-semibold">التذكيرات الداخلية</h2>
+          <p className="text-sm text-[#6b6358]">تظهر هنا السجلات الداخلية فقط؛ لا يعني ظهورها إرسال إشعار إلى جهازك.</p>
+          {reminders.length === 0 && <p className="rounded-xl border border-dashed border-[#d9d4c7] p-5 text-sm text-[#6b6358]">لا توجد تذكيرات محفوظة.</p>}
+          {reminders.map(reminder => <article key={reminder.id} className="rounded-2xl border border-[#d9d4c7] bg-white p-4 dark:border-[#3d3830] dark:bg-[#25221d]">
+            <div className="flex flex-wrap justify-between gap-2"><strong>{reminder.title}</strong><span className="text-xs">{reminder.status === "scheduled" ? "مجدول" : reminder.status === "cancelled" ? "ملغى" : reminder.status === "expired" ? "انتهى" : "حالة أخرى"}</span></div>
+            <p className="mt-1 text-xs text-[#6b6358]">الموعد: {dateLabel(reminder.starts_at)} · وقت التذكير: {dateLabel(reminder.remind_at)}</p>
           </article>)}
         </section>
 
