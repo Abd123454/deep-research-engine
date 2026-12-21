@@ -208,7 +208,7 @@ export async function enqueueMemoryExtraction(
 ): Promise<void> {
   const queue = getMemoryQueue();
   if (!queue) return;
-  await queue.add("memory", { userId, conversation }, { attempts: 2 });
+  await queue.add("memory", { userId, conversation, observedAt: new Date().toISOString(), sourceRef: "queue:" + crypto.randomUUID() }, { attempts: 2, removeOnComplete: true, removeOnFail: true });
 }
 
 // ---------- Workers (for the worker process) ----------
@@ -252,7 +252,7 @@ export function createEmailWorker(
 }
 
 export function createMemoryWorker(
-  processor: (job: { userId: string; conversation: string }) => Promise<void>
+  processor: (job: { userId: string; conversation: string; observedAt?: string; sourceRef?: string }) => Promise<void>
 ): Worker | null {
   const conn = getConnection();
   if (!conn) return null;
