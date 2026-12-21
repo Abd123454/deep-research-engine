@@ -11,11 +11,24 @@ interface Memory {
   createdAt: string;
   lastAccessed: string | null;
   accessCount: number;
+  revision: number;
+  sourceKind: string;
+  sourceRef: string | null;
+  observedAt: string | null;
+  validUntil: string | null;
+  retainUntil: string | null;
+  sensitivity: "personal" | "private";
+  status: string;
+  claimKey: string | null;
 }
 
 export default function MemoryPage() {
   const [memories, setMemories] = React.useState<Memory[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [claimKey, setClaimKey] = React.useState("");
+  const [sensitivity, setSensitivity] = React.useState<"private" | "personal">("private");
+  const [retentionDays, setRetentionDays] = React.useState(90);
+  const [validity, setValidity] = React.useState("");
   const [showAdd, setShowAdd] = React.useState(false);
   const [newType, setNewType] = React.useState("fact");
   const [newContent, setNewContent] = React.useState("");
@@ -69,52 +82,45 @@ export default function MemoryPage() {
     }
   }
 
-  React.useEffect(() => {
-    fetch("/api/memories")
-      .then((r) => r.json())
-      .then((data) => setMemories(data.memories || []))
-      .finally(() => setLoading(false));
-  }, []);
-
+  async function refresh() {
+    try {
+      const res = await fetch("/api/memories", { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      setMemories(data.memories || []);
+    } catch { setMemoryError("تعذر تحميل الذاكرة."); }
+    finally { setLoading(false); }
+  }
+  React.useEffect(() => { void refresh(); }, []);
+  async function mutate(url: string, method: string, body?: unknown) {
+    setMemoryError(null);
+    try {
+      const res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Memory operation failed.");
+      await refresh();
+      return true;
+    } catch (err) { setMemoryError(err instanceof Error ? err.message : "Memory operation failed."); return false; }
+  }
   async function addMemory() {
     if (!newContent.trim()) return;
-    const res = await fetch("/api/memories", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type: newType, content: newContent }),
-    });
-    const data = await res.json();
-    if (data.memory) {
-      setMemories((prev) => [data.memory, ...prev]);
-      setNewContent("");
-      setShowAdd(false);
+    if (await mutate("/api/memories", "POST", { type: newType, content: newContent, claimKey: claimKey || null, sensitivity, retentionDays, validUntil: validity ? new Date(validity).toISOString() : null })) {
+      setNewContent(""); setShowAdd(false); setClaimKey(""); setValidity("");
     }
   }
-
   async function deleteMemory(id: string) {
-    await fetch(`/api/memories/${id}`, { method: "DELETE" });
-    setMemories((prev) => prev.filter((m) => m.id !== id));
+    if (window.confirm("حذف هذه الذاكرة من التخزين النشط؟")) await mutate(`/api/memories/${id}`, "DELETE");
   }
-
-  async function saveEdit(id: string) {
-    await fetch(`/api/memories/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: editContent }),
-    });
-    setMemories((prev) => prev.map((m) => (m.id === id ? { ...m, content: editContent } : m)));
-    setEditingId(null);
+  async function saveEdit(id: string, resolveConflict = false) {
+    const memory = memories.find(m => m.id === id);
+    if (!memory) return;
+    if (resolveConflict && !window.confirm("اعتماد هذه الحقيقة وحذف الذكريات الأخرى لنفس مفتاح التعارض؟")) return;
+    if (await mutate(`/api/memories/${id}`, "PATCH", { content: editingId === id ? editContent : memory.content, revision: memory.revision, claimKey: editingId === id ? claimKey || null : memory.claimKey, sensitivity: editingId === id ? sensitivity : memory.sensitivity, resolveConflict })) setEditingId(null);
   }
-
-  function exportMemories() {
-    const blob = new Blob([JSON.stringify(memories, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "quaesitor-memories.json";
-    a.click();
-    URL.revokeObjectURL(url);
+  async function eraseAll() {
+    if (window.confirm("حذف كل الذكريات النشطة؟ لا يشمل هذا المحادثات والنسخ الاحتياطية.")) await mutate("/api/memories", "DELETE", { confirm: "ERASE_PERSONAL_MEMORY" });
   }
+  function exportMemories() { window.location.assign("/api/memory/export"); }
 
   if (loading) {
     return <div className="flex items-center justify-center min-h-screen font-body text-lg text-[#6b6358]">Loading...</div>;
@@ -199,6 +205,7 @@ export default function MemoryPage() {
               <option value="fact">Fact</option>
               <option value="preference">Preference</option>
               <option value="context">Context</option>
+              <option value="entity">Entity</option><option value="event">Event</option>
             </select>
             <textarea
               value={newContent}
@@ -208,6 +215,12 @@ export default function MemoryPage() {
               className="w-full bg-transparent border-0 font-body text-base text-[#2a2620] dark:text-[#e8e3d8] placeholder:text-[#6b6358] outline-none resize-none"
               style={{ boxShadow: "none", minHeight: "auto", padding: "0" }}
             />
+            <div className="grid gap-2 my-2">
+              <label>مفتاح الحقيقة (اختياري)<input value={claimKey} onChange={e => setClaimKey(e.target.value)} placeholder="location.city" /></label>
+              <label>الحساسية<select value={sensitivity} onChange={e => setSensitivity(e.target.value as "private" | "personal")}><option value="private">خاصة — لا تستخدم في النموذج</option><option value="personal">مسموح باسترجاعها للنموذج</option></select></label>
+              <label>الاحتفاظ بالأيام<input type="number" min={1} max={365} value={retentionDays} onChange={e => setRetentionDays(Number(e.target.value))} /></label>
+              <label>انتهاء الصلاحية<input type="datetime-local" value={validity} onChange={e => setValidity(e.target.value)} /></label>
+            </div>
             <div className="flex gap-2 mt-3">
               <button onClick={addMemory} className="bg-[#b5673a] text-[#faf8f3] rounded-lg px-4 py-2 font-ui text-sm font-medium hover:bg-[#8b4513] transition-colors">Save</button>
               <button onClick={() => setShowAdd(false)} className="border border-[#6b6358] text-[#2a2620] dark:text-[#e8e3d8] rounded-lg px-4 py-2 font-ui text-sm hover:bg-[#e0d9c8] dark:hover:bg-[#322e28] transition-colors">Cancel</button>
@@ -215,6 +228,8 @@ export default function MemoryPage() {
           </div>
         )}
 
+        <button onClick={eraseAll} className="text-sm text-red-700 mb-4">محو كل الذكريات</button>
+        {memoryError && <p role="alert" className="text-red-700">{memoryError}</p>}
         {memories.length === 0 ? (
           <div className="text-center py-16">
             <Brain className="h-12 w-12 text-[#d9d4c7] mx-auto mb-4" />
@@ -239,16 +254,20 @@ export default function MemoryPage() {
                     ) : (
                       <p className="font-body text-base text-[#2a2620] dark:text-[#e8e3d8]">{memory.content}</p>
                     )}
-                    <p className="font-ui text-xs text-[#6b6358] mt-2">Accessed {memory.accessCount} times</p>
+                    <p className="font-ui text-xs text-[#6b6358] mt-2">الحالة: {memory.status} · المصدر: {memory.sourceKind} · الثقة: {memory.confidence} · الإصدار: {memory.revision}</p>
+                    <p className="font-ui text-xs text-[#6b6358] break-all">المرجع: {memory.sourceRef ?? "غير متوفر"} · الرصد: {memory.observedAt ?? "غير معروف"}</p>
+                    <p className="font-ui text-xs text-[#6b6358]">الصلاحية: {memory.validUntil ?? "حتى الاحتفاظ"} · المحو: {memory.retainUntil} · {memory.sensitivity} · {memory.claimKey}</p>
+                    {editingId === memory.id && <div className="grid gap-2"><label>مفتاح الحقيقة<input value={claimKey} onChange={e => setClaimKey(e.target.value)} /></label><label>الحساسية<select value={sensitivity} onChange={e => setSensitivity(e.target.value as "private" | "personal")}><option value="private">خاصة</option><option value="personal">متاحة للنموذج</option></select></label></div>}
+                    {memory.status === "conflict" && <button onClick={() => saveEdit(memory.id, true)} className="text-sm underline">اعتماد هذا العنصر وحذف المنافسة</button>}
                   </div>
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center gap-1 ">
                     {editingId === memory.id ? (
                       <button onClick={() => saveEdit(memory.id)} className="p-1.5 text-[#6b6358] hover:text-[#b5673a]">
                         <Plus className="h-4 w-4" />
                       </button>
                     ) : (
                       <button
-                        onClick={() => { setEditingId(memory.id); setEditContent(memory.content); }}
+                        onClick={() => { setEditingId(memory.id); setEditContent(memory.content); setClaimKey(memory.claimKey ?? ""); setSensitivity(memory.sensitivity); }}
                         className="p-1.5 text-[#6b6358] hover:text-[#2a2620] dark:hover:text-[#e8e3d8]"
                       >
                         <Brain className="h-4 w-4" />
