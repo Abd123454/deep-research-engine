@@ -1,4 +1,5 @@
 import { listAuthorizedCalendarSourceOwners, ingestCalendarEvent, type SyntheticCalendarEvent } from "./proactive-reminders";
+import { logger } from "./logger";
 
 /** Read-only adapter boundary; external OAuth implementations are not included. */
 export interface CalendarReadConnector {
@@ -18,13 +19,23 @@ export function registerCalendarReadConnector(connector: CalendarReadConnector):
 }
 
 /** Poll only owners who enabled this connector and the autonomy feature. */
-export async function pollCalendarReadConnectors(): Promise<{ received: number; accepted: number }> {
+export async function pollCalendarReadConnectors(): Promise<{ received: number; accepted: number; failed: number }> {
   let received = 0;
   let accepted = 0;
+  let failed = 0;
   for (const connector of connectors.values()) {
     const owners = listAuthorizedCalendarSourceOwners(connector.sourceId);
     for (const userId of owners) {
-      const events = await connector.listChangedEvents(userId);
+      let events: SyntheticCalendarEvent[];
+      try {
+        events = await connector.listChangedEvents(userId);
+      } catch {
+        // Provider errors can contain tokens or private event data. Keep the
+        // diagnostic generic and continue with other authorized owners.
+        failed++;
+        logger.warn({ sourceId: connector.sourceId, userId }, "Calendar connector poll failed");
+        continue;
+      }
       received += events.length;
       for (const event of events) {
         if (event.userId !== userId || event.sourceId !== connector.sourceId) continue;
@@ -32,7 +43,7 @@ export async function pollCalendarReadConnectors(): Promise<{ received: number; 
       }
     }
   }
-  return { received, accepted };
+  return { received, accepted, failed };
 }
 
 export function resetCalendarReadConnectorsForTest(): void {

@@ -13,6 +13,7 @@ vi.mock("../sanitize-error", () => ({ sanitizeError: (e: unknown) => String(e) }
 import { ingestCalendarEvent, listInternalReminders, processCalendarReminders, setCalendarSourceAuthorization } from "../proactive-reminders";
 import { runAutonomyPulse } from "../autonomy-runner";
 import { registerCalendarReadConnector, resetCalendarReadConnectorsForTest } from "../calendar-connectors";
+import { logger } from "../logger";
 import type { SyntheticCalendarEvent } from "../proactive-reminders";
 
 const now = new Date("2026-12-21T12:00:00.000Z");
@@ -151,5 +152,22 @@ describe("proactive synthetic calendar to internal reminder path", () => {
     state.queueAvailable = true;
     await runAutonomyPulse();
     expect(listInternalReminders("alice")).toHaveLength(1);
+  });
+
+  it("continues processing other owners and pending reminders when a connector fails", async () => {
+    state.db.prepare("INSERT INTO autonomy_settings(user_id,enabled) VALUES('bob',1)").run();
+    setCalendarSourceAuthorization("bob", "campus-test", true);
+    resetCalendarReadConnectorsForTest();
+    registerCalendarReadConnector({ sourceId: "campus-test", listChangedEvents: async userId => {
+      if (userId === "alice") throw new Error("private token must not be logged");
+      return [{ ...event(1), userId: "bob" }];
+    } });
+    ingestCalendarEvent(event(1), now.toISOString());
+    await runAutonomyPulse();
+    expect(listInternalReminders("alice")).toHaveLength(1);
+    expect(listInternalReminders("bob")).toHaveLength(1);
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
+      { sourceId: "campus-test", userId: "alice" }, "Calendar connector poll failed",
+    );
   });
 });
