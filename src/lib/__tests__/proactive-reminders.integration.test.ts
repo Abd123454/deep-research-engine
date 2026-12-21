@@ -76,6 +76,14 @@ describe("proactive synthetic calendar to internal reminder path", () => {
     expect((state.db.prepare("SELECT decision_reason FROM calendar_event_inbox").get() as { decision_reason: string }).decision_reason).toBe("outside_seven_day_window");
   });
 
+  it("cancels a previously scheduled reminder when a change moves the event beyond the decision window", () => {
+    ingestCalendarEvent(event(1), now.toISOString());
+    processCalendarReminders(now);
+    ingestCalendarEvent(event(2, { startsAt: "2027-02-01T10:00:00.000Z" }), "2026-12-21T12:05:00.000Z");
+    expect(processCalendarReminders(new Date("2026-12-21T12:05:00.000Z"))).toMatchObject({ cancelled: 1 });
+    expect(listInternalReminders("alice")[0]).toMatchObject({ status: "cancelled", event_version: 2, decision_reason: "outside_seven_day_window" });
+  });
+
   it("cancels the reminder after event cancellation or source revocation", () => {
     ingestCalendarEvent(event(1), now.toISOString());
     processCalendarReminders(now);

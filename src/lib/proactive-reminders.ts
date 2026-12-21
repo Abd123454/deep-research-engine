@@ -113,8 +113,12 @@ export function processCalendarReminders(now = new Date()): { created: number; u
         reason = "event_already_started";
         stats.quiet++;
       } else if (startsAt.getTime() - now.getTime() > MAX_LOOKAHEAD_MS) {
+        if (existing?.status === "scheduled") {
+          db.prepare("UPDATE internal_reminders SET event_version=?,status='cancelled',decision_reason=?,updated_at=? WHERE id=?")
+            .run(version, "outside_seven_day_window", timestamp, existing.id);
+          stats.cancelled++;
+        } else stats.quiet++;
         reason = "outside_seven_day_window";
-        stats.quiet++;
       } else {
         const remindAt = new Date(Math.max(now.getTime(), startsAt.getTime() - REMINDER_LEAD_MS)).toISOString();
         if (existing) {
