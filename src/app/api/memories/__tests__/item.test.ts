@@ -1,76 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-
-const state = vi.hoisted(() => ({
-  authenticated: true,
-  postgres: false,
-  sqliteChanges: 1,
-  userId: "user-a",
-  audit: vi.fn(),
-  deleteMany: vi.fn(),
-  executeRaw: vi.fn(),
-  run: vi.fn(),
-}));
-
-vi.mock("@/lib/auth", () => ({
-  getUserId: () => state.userId,
-  requireAuth: () => state.authenticated ? null : new Response("unauthorized", { status: 401 }),
-}));
-vi.mock("@/lib/audit", () => ({ logSensitiveAction: state.audit }));
-vi.mock("@/lib/db", () => ({
-  isPostgresAvailable: () => state.postgres,
-  getPrismaDb: async () => ({ longTermMemory: { deleteMany: state.deleteMany }, $executeRaw: state.executeRaw }),
-  getDb: () => ({ prepare: () => ({ run: state.run }) }),
-}));
-
-import { DELETE, PATCH } from "../[id]/route";
-
-function request(method: string, body?: unknown) {
-  return new NextRequest("http://localhost/api/memories/memory-1", {
-    method,
-    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+import { MemoryError } from "@/lib/memory-lifecycle-core";
+const state = vi.hoisted(() => ({ authenticated:true, correct:vi.fn(), erase:vi.fn(), audit:vi.fn() }));
+vi.mock("@/lib/auth",()=>({getUserId:()=>"user-a",requireAuth:()=>state.authenticated?null:new Response("unauthorized",{status:401})}));
+vi.mock("@/lib/audit",()=>({logSensitiveAction:state.audit}));
+vi.mock("@/lib/memory-lifecycle",()=>({correctPersonalMemory:state.correct,erasePersonalMemory:state.erase}));
+import {PATCH,DELETE} from "../[id]/route";
+const ctx={params:Promise.resolve({id:"m"})};
+function req(method:string,body?:unknown){return new NextRequest("http://localhost/api/memories/m",{method,...(body===undefined?{}:{headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})});}
+beforeEach(()=>{vi.clearAllMocks();state.authenticated=true;state.correct.mockResolvedValue({updated:true,revision:2});state.erase.mockResolvedValue(true);});
+describe("authenticated memory item",()=>{
+  it("corrects and deletes only with authenticated owner",async()=>{
+    expect((await PATCH(req("PATCH",{content:"Corrected fact",revision:1}),ctx)).status).toBe(200);
+    expect(state.correct).toHaveBeenCalledWith("user-a","m",{content:"Corrected fact",revision:1});
+    expect((await DELETE(req("DELETE"),ctx)).status).toBe(200);expect(state.erase).toHaveBeenCalledWith("user-a","m");expect(state.audit).toHaveBeenCalledTimes(2);
   });
-}
-
-function context(id = "memory-1") { return { params: Promise.resolve({ id }) }; }
-
-describe("/api/memories/[id]", () => {
-  beforeEach(() => {
-    state.authenticated = true;
-    state.postgres = false;
-    state.sqliteChanges = 1;
-    state.userId = "user-a";
-    state.audit.mockReset();
-    state.run.mockReset().mockImplementation(() => ({ changes: state.sqliteChanges }));
-    state.deleteMany.mockReset().mockResolvedValue({ count: 1 });
-    state.executeRaw.mockReset().mockResolvedValue(1);
+  it("returns 404 for unowned memory and 409 for stale revision", async()=>{
+    state.correct.mockRejectedValueOnce(new MemoryError(404,"Memory not found.")).mockRejectedValueOnce(new MemoryError(409,"Memory changed; reload."));state.erase.mockResolvedValue(false);
+    expect((await PATCH(req("PATCH",{revision:1}),ctx)).status).toBe(404);
+    expect((await PATCH(req("PATCH",{revision:1}),ctx)).status).toBe(409);
+    expect((await DELETE(req("DELETE"),ctx)).status).toBe(404);
   });
-
-  it("updates only the current owner's memory", async () => {
-    const response = await PATCH(request("PATCH", { content: "Corrected personal fact" }), context());
-    expect(response.status).toBe(200);
-    expect(state.run).toHaveBeenCalledWith("Corrected personal fact", "memory-1", "user-a");
-    expect(state.audit).toHaveBeenCalledWith("memory.update", "user-a", expect.anything(), { memoryId: "memory-1" });
-  });
-
-  it("returns the same not-found response for an unowned memory", async () => {
-    state.sqliteChanges = 0;
-    expect((await PATCH(request("PATCH", { content: "Corrected personal fact" }), context())).status).toBe(404);
-    expect((await DELETE(request("DELETE"), context())).status).toBe(404);
-  });
-
-  it("scopes Postgres deletion by memory and authenticated user", async () => {
-    state.postgres = true;
-    const response = await DELETE(request("DELETE"), context());
-    expect(response.status).toBe(200);
-    expect(state.deleteMany).toHaveBeenCalledWith({ where: { id: "memory-1", userId: "user-a" } });
-  });
-
-  it("rejects unauthenticated changes before storage access", async () => {
-    state.authenticated = false;
-    expect((await DELETE(request("DELETE"), context())).status).toBe(401);
-    expect((await PATCH(request("PATCH", { content: "Corrected personal fact" }), context())).status).toBe(401);
-    expect(state.run).not.toHaveBeenCalled();
-    expect(state.deleteMany).not.toHaveBeenCalled();
-  });
+  it("rejects unauthenticated changes before storage",async()=>{state.authenticated=false;expect((await PATCH(req("PATCH",{}),ctx)).status).toBe(401);expect((await DELETE(req("DELETE"),ctx)).status).toBe(401);expect(state.correct).not.toHaveBeenCalled();expect(state.erase).not.toHaveBeenCalled();});
 });
