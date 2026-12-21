@@ -137,9 +137,10 @@ export async function getConsents(userId: string): Promise<ConsentMap> {
       Sentry.captureException(err);
       logger.warn(
         { module: "consent", err: err instanceof Error ? err.message : String(err) },
-        "Postgres getConsents failed — falling back to SQLite"
+        "Postgres getConsents failed — denying consent"
       );
     }
+    return emptyConsentMap();
   }
 
   // SQLite.
@@ -233,9 +234,10 @@ export async function setConsent(
       Sentry.captureException(err);
       logger.warn(
         { module: "consent", err: err instanceof Error ? err.message : String(err) },
-        "Postgres setConsent failed — falling back to SQLite"
+        "Postgres setConsent failed — no alternate write"
       );
     }
+    return null;
   }
 
   // SQLite.
