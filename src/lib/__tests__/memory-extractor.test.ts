@@ -3,7 +3,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Mock LLM.
-const mockSmart = vi.fn();
+const { mockSmart, mockWrite } = vi.hoisted(() => ({ mockSmart: vi.fn(), mockWrite: vi.fn(async (_owner: string, items: unknown[]) => ({ stored: items.length, memories: [] })) }));
 vi.mock("../llm-provider", () => ({
   getLLM: vi.fn(async () => ({
     provider: "nvidia",
@@ -36,11 +36,11 @@ vi.mock("../db", () => ({
 }));
 
 vi.mock("../memory-lifecycle", () => ({
-  writePersonalMemories: vi.fn(async (_owner: string, items: unknown[]) => ({ stored: items.length, memories: [] })),
+  writePersonalMemories: mockWrite,
   listPersonalMemories: vi.fn(async () => []),
   erasePersonalMemory: vi.fn(async () => false),
 }));
-import { extractMemories, storeMemories, getMemories } from "../memory-extractor";
+import { extractMemories, storeMemories, storeExplicitMemory, getMemories } from "../memory-extractor";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -123,6 +123,15 @@ describe("storeMemories", () => {
   it("returns 0 for empty memories array", async () => {
     const result = await storeMemories("test-user", []);
     expect(result).toBe(0);
+  });
+});
+
+describe("storeExplicitMemory", () => {
+  it("treats a direct remember command as one-item consent for recall", async () => {
+    expect(await storeExplicitMemory("test-user", "User prefers Arabic" )).toBe(true);
+    expect(mockWrite).toHaveBeenCalledWith("test-user", [expect.objectContaining({
+      type: "fact", content: "User prefers Arabic", confidence: 1, sensitivity: "personal",
+    })], "explicit", undefined, expect.any(String));
   });
 });
 
