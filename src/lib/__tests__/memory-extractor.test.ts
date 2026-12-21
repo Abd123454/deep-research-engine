@@ -35,6 +35,11 @@ vi.mock("../db", () => ({
   getPrismaDb: vi.fn(async () => null),
 }));
 
+vi.mock("../memory-lifecycle", () => ({
+  writePersonalMemories: vi.fn(async (_owner: string, items: unknown[]) => ({ stored: items.length, memories: [] })),
+  listPersonalMemories: vi.fn(async () => []),
+  erasePersonalMemory: vi.fn(async () => false),
+}));
 import { extractMemories, storeMemories, getMemories } from "../memory-extractor";
 
 beforeEach(() => {
@@ -108,7 +113,7 @@ describe("extractMemories", () => {
 
 describe("storeMemories", () => {
   it("stores memories and returns count", async () => {
-    const result = await storeMemories(null, [
+    const result = await storeMemories("test-user", [
       { type: "fact", content: "Test fact", confidence: 0.9 },
       { type: "preference", content: "Test pref", confidence: 0.8 },
     ]);
@@ -116,19 +121,19 @@ describe("storeMemories", () => {
   });
 
   it("returns 0 for empty memories array", async () => {
-    const result = await storeMemories(null, []);
+    const result = await storeMemories("test-user", []);
     expect(result).toBe(0);
   });
 });
 
 describe("getMemories", () => {
   it("returns array of memories", async () => {
-    const result = await getMemories(null);
+    const result = await getMemories("test-user");
     expect(Array.isArray(result)).toBe(true);
   });
 
   it("filters by type when provided", async () => {
-    const result = await getMemories(null, "fact");
+    const result = await getMemories("test-user", "fact");
     expect(Array.isArray(result)).toBe(true);
   });
 });
