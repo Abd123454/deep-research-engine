@@ -84,6 +84,42 @@ describe("proactive synthetic calendar to internal reminder path", () => {
     expect(listInternalReminders("alice")[0]).toMatchObject({ status: "cancelled", event_version: 2, decision_reason: "outside_seven_day_window" });
   });
 
+  it("revisits a distant event when it enters the window without a new source version", () => {
+    ingestCalendarEvent(event(1, { startsAt: "2027-01-01T12:00:00.000Z" }), now.toISOString());
+    processCalendarReminders(now);
+    expect(listInternalReminders("alice")).toHaveLength(0);
+    expect(processCalendarReminders(new Date("2026-12-25T12:00:00.000Z"))).toMatchObject({ created: 1 });
+    expect(processCalendarReminders(new Date("2026-12-25T12:01:00.000Z"))).toMatchObject({ created: 0, updated: 0 });
+    expect(listInternalReminders("alice")).toHaveLength(1);
+  });
+
+  it("reuses the reminder when a postponed event becomes eligible again", () => {
+    ingestCalendarEvent(event(1), now.toISOString());
+    processCalendarReminders(now);
+    const id = listInternalReminders("alice")[0].id;
+    ingestCalendarEvent(event(2, { startsAt: "2027-01-01T12:00:00.000Z" }), now.toISOString());
+    processCalendarReminders(now);
+    expect(processCalendarReminders(new Date("2026-12-25T12:00:00.000Z"))).toMatchObject({ updated: 1 });
+    expect(listInternalReminders("alice")).toMatchObject([{ id, status: "scheduled", event_version: 2 }]);
+  });
+
+  it("expires scheduled reminders when their event starts, without another delivery", () => {
+    ingestCalendarEvent(event(1), now.toISOString());
+    processCalendarReminders(now);
+    processCalendarReminders(new Date("2026-12-23T09:00:00.000Z"));
+    expect(listInternalReminders("alice")[0]).toMatchObject({ status: "expired", decision_reason: "event_already_started" });
+  });
+
+  it("restores an eligible reminder after source authorization is reenabled", () => {
+    ingestCalendarEvent(event(1), now.toISOString());
+    processCalendarReminders(now);
+    setCalendarSourceAuthorization("alice", "campus-test", false);
+    processCalendarReminders(now);
+    setCalendarSourceAuthorization("alice", "campus-test", true);
+    expect(processCalendarReminders(now)).toMatchObject({ updated: 1 });
+    expect(listInternalReminders("alice")).toMatchObject([{ status: "scheduled", event_version: 1 }]);
+  });
+
   it("cancels the reminder after event cancellation or source revocation", () => {
     ingestCalendarEvent(event(1), now.toISOString());
     processCalendarReminders(now);

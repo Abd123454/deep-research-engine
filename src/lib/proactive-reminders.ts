@@ -73,11 +73,21 @@ export function processCalendarReminders(now = new Date()): { created: number; u
       JOIN autonomy_event_sources s ON s.user_id=e.user_id AND s.source_id=e.source_id
       JOIN autonomy_settings a ON a.user_id=e.user_id
       WHERE e.event_version>e.processed_version
+        OR (s.enabled=1 AND a.enabled=1 AND e.event_status='confirmed'
+          AND e.decision_reason='outside_seven_day_window' AND e.starts_at<=?)
+        OR (s.enabled=1 AND a.enabled=1 AND e.event_status='confirmed'
+          AND e.decision_reason IN ('source_authorization_revoked','autonomy_disabled')
+          AND e.starts_at>?)
+        OR EXISTS (SELECT 1 FROM internal_reminders r WHERE r.user_id=e.user_id
+          AND r.source_id=e.source_id AND r.event_id=e.event_id
+          AND r.status='scheduled' AND r.starts_at<=?)
         OR ((s.enabled=0 OR a.enabled=0) AND EXISTS (
           SELECT 1 FROM internal_reminders r WHERE r.user_id=e.user_id AND r.source_id=e.source_id
             AND r.event_id=e.event_id AND r.status='scheduled'
         ))
-      ORDER BY e.observed_at ASC,e.event_version ASC`).all() as Array<Record<string, unknown>>;
+      ORDER BY e.observed_at ASC,e.event_version ASC`).all(
+        new Date(now.getTime() + MAX_LOOKAHEAD_MS).toISOString(), timestamp, timestamp,
+      ) as Array<Record<string, unknown>>;
     const stats = { created: 0, updated: 0, cancelled: 0, quiet: 0 };
 
     for (const row of pending) {
@@ -86,9 +96,9 @@ export function processCalendarReminders(now = new Date()): { created: number; u
       const status = String(row.event_status);
       const sourceEnabled = Number(row.source_enabled) === 1;
       const autonomyEnabled = Number(row.autonomy_enabled) === 1;
-      const existing = db.prepare(`SELECT id,event_version,status FROM internal_reminders
+      const existing = db.prepare(`SELECT id,event_version,status,decision_reason FROM internal_reminders
         WHERE user_id=? AND source_id=? AND event_id=?`).get(owner, sourceId, eventId) as
-        { id: string; event_version: number; status: string } | undefined;
+        { id: string; event_version: number; status: string; decision_reason?: string } | undefined;
       let reason: string;
 
       if (!sourceEnabled || !autonomyEnabled) {
@@ -128,6 +138,15 @@ export function processCalendarReminders(now = new Date()): { created: number; u
               .run(version, String(row.title), startsAt.toISOString(), remindAt, timestamp, existing.id);
             stats.updated++;
             reason = "updated_existing_reminder";
+          } else if ((existing.status === "cancelled" &&
+            ["outside_seven_day_window", "source_authorization_revoked", "autonomy_disabled", "source_event_cancelled"].includes(existing.decision_reason ?? "") &&
+            (existing.decision_reason !== "source_event_cancelled" || Number(existing.event_version) < version)) ||
+            (existing.status === "expired" && existing.decision_reason === "event_already_started" && Number(existing.event_version) < version)) {
+            db.prepare(`UPDATE internal_reminders SET event_version=?,title=?,starts_at=?,remind_at=?,
+              status='scheduled',decision_reason='event_became_eligible',updated_at=? WHERE id=?`)
+              .run(version, String(row.title), startsAt.toISOString(), remindAt, timestamp, existing.id);
+            stats.updated++;
+            reason = "event_became_eligible";
           } else {
             reason = "duplicate_or_non_reactivating_version";
             stats.quiet++;
