@@ -1,76 +1,40 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getUserId, requireAuth } from "@/lib/auth";
 import { logSensitiveAction } from "@/lib/audit";
-import { getMemories, storeMemories } from "@/lib/memory-extractor";
-
+import { eraseAllPersonalMemories, listPersonalMemories, writePersonalMemories } from "@/lib/memory-lifecycle";
+import { MemoryError, validateInput, nowIso } from "@/lib/memory-lifecycle-core";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-
-const MEMORY_TYPES = new Set(["fact", "preference", "context"]);
-
-export async function GET(req: NextRequest) {
-  const authFailure = requireAuth(req);
-  if (authFailure) return authFailure;
-
-  const memories = await getMemories(getUserId(req));
-  return NextResponse.json({ ok: true, memories }, { headers: { "Cache-Control": "no-store" } });
+const headers = { "Cache-Control": "no-store" };
+function failure(err: unknown) {
+  return NextResponse.json({ ok: false, error: err instanceof MemoryError ? err.message : "Memory storage unavailable." }, { status: err instanceof MemoryError ? err.status : 503, headers });
 }
-
-/** Explicit user action is one-memory consent; extraction stays independently opt-in. */
+export async function GET(req: NextRequest) {
+  const auth = requireAuth(req); if (auth) return auth;
+  try { return NextResponse.json({ ok: true, memories: await listPersonalMemories(getUserId(req)) }, { headers }); }
+  catch (err) { return failure(err); }
+}
 export async function POST(req: NextRequest) {
-  const authFailure = requireAuth(req);
-  if (authFailure) return authFailure;
-
-  let body: unknown;
+  const auth = requireAuth(req); if (auth) return auth;
   try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ ok: false, error: "Invalid JSON body." }, { status: 400 });
-  }
-  if (!body || typeof body !== "object") {
-    return NextResponse.json({ ok: false, error: "Invalid memory." }, { status: 400 });
-  }
-
-  const value = body as Record<string, unknown>;
-  const manualSingle = !Array.isArray(value.memories);
-  const rawItems = manualSingle ? [value] : value.memories as unknown[];
-  if (rawItems.length === 0 || rawItems.length > 20) {
-    return NextResponse.json({ ok: false, error: "Provide between 1 and 20 memories." }, { status: 400 });
-  }
-  const items = rawItems.map((raw) => {
-    const item = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
-    return {
-      type: typeof item.type === "string" ? item.type : "",
-      content: typeof item.content === "string" ? item.content.trim() : "",
-    };
-  });
-  if (items.some(({ type, content }) => !MEMORY_TYPES.has(type) || content.length < 6 || content.length > 500)) {
-    return NextResponse.json(
-      { ok: false, error: "Memory type or content is invalid." },
-      { status: 400 },
-    );
-  }
-
-  const userId = getUserId(req);
+    const body = await req.json().catch(() => { throw new MemoryError(400, "Invalid JSON."); });
+    const batch = Array.isArray(body?.memories);
+    const raw = batch ? body.memories : [body];
+    if (!raw.length || raw.length > 20) throw new MemoryError(400, "Provide 1–20 memories.");
+    const items = raw.map((item: unknown) => validateInput(item, nowIso()));
+    const userId = getUserId(req);
+    const result = await writePersonalMemories(userId, items, "manual");
+    if (result.stored) logSensitiveAction("memory.create", userId, req, { count: result.stored });
+    return NextResponse.json(batch ? { ok: true, stored: result.stored, memories: result.memories } : { ok: true, memory: result.memories[0] }, { status: result.stored ? 201 : 200, headers });
+  } catch (err) { return failure(err); }
+}
+export async function DELETE(req: NextRequest) {
+  const auth = requireAuth(req); if (auth) return auth;
   try {
-    const stored = await storeMemories(userId, items.map((item) => ({
-      type: item.type as "fact" | "preference" | "context",
-      content: item.content,
-      confidence: 1,
-    })));
-    const allMemories = await getMemories(userId);
-    const memory = manualSingle
-      ? allMemories.find((item) => item.content === items[0]?.content && item.type === items[0]?.type)
-      : undefined;
-    if (manualSingle && !memory) {
-      return NextResponse.json({ ok: false, error: "Memory storage unavailable." }, { status: 503 });
-    }
-    if (stored > 0) logSensitiveAction("memory.create", userId, req, { count: stored });
-    return NextResponse.json(
-      manualSingle ? { ok: true, memory } : { ok: true, stored },
-      { status: manualSingle && stored > 0 ? 201 : 200, headers: { "Cache-Control": "no-store" } },
-    );
-  } catch {
-    return NextResponse.json({ ok: false, error: "Memory storage unavailable." }, { status: 503 });
-  }
+    const body = await req.json().catch(() => null);
+    if (body?.confirm !== "ERASE_PERSONAL_MEMORY") throw new MemoryError(400, "Explicit confirmation required.");
+    const userId = getUserId(req), count = await eraseAllPersonalMemories(userId);
+    logSensitiveAction("memory.delete", userId, req, { count });
+    return NextResponse.json({ ok: true, deleted: count, scope: "active memory storage" }, { headers });
+  } catch (err) { return failure(err); }
 }
