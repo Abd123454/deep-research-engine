@@ -128,6 +128,7 @@ describe("storeMemories", () => {
 
 describe("storeExplicitMemory", () => {
   it("treats a direct remember command as one-item consent for recall", async () => {
+    mockWrite.mockResolvedValueOnce({ stored: 1, memories: [{}] });
     expect(await storeExplicitMemory("test-user", "User prefers Arabic" )).toBe(true);
     expect(mockWrite).toHaveBeenCalledWith("test-user", [expect.objectContaining({
       type: "fact", content: "User prefers Arabic", confidence: 1, sensitivity: "personal",
