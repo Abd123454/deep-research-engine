@@ -57,9 +57,12 @@ export async function POST(req: NextRequest) {
   // conversation history and memory store. Cross-tenant data leakage.
   // Use the multi-tenant-safe `getUserId(req)` resolver instead.
   const userId = getUserId(req);
-  const conversationId = await getOrCreateConversation(body.conversationId || null, userId, message);
+  const observedAt = new Date().toISOString();
+  let conversationId: string;
+  try { conversationId = await getOrCreateConversation(body.conversationId || null, userId, message); }
+  catch { return Response.json({ error: "Conversation not found." }, { status: 404 }); }
 
-  await saveMessage(conversationId, "user", message);
+  const sourceMessageId = await saveMessage(conversationId, "user", message);
   const history = await getHistory(conversationId);
   const memories = await recallRelevantMemories(userId, message, 5);
 
@@ -128,13 +131,13 @@ export async function POST(req: NextRequest) {
         // V3 audit fix: `isMemoryExtractionEnabled` now reads the consent
         // ledger (GDPR Art. 7) and is async — `await` it.
         const memoryCmd = detectMemoryCommand(message);
-        if (memoryCmd.isMemoryCommand && memoryCmd.content) {
-          storeExplicitMemory(userId, memoryCmd.content).catch((err: unknown) => {
-            logger.warn({ err }, "Non-critical error in storeExplicitMemory (agent route)");
+        if (sourceMessageId && memoryCmd.isMemoryCommand && memoryCmd.content) {
+          storeExplicitMemory(userId, memoryCmd.content, "message:" + sourceMessageId, observedAt).catch(() => {
+            logger.warn("Non-critical error in storeExplicitMemory (agent route)");
           });
-        } else if (await isMemoryExtractionEnabled(userId)) {
-          extractAndStoreMemories(userId, `user: ${message}\nassistant: ${fullResponse}`).catch((err: unknown) => {
-            logger.warn({ err }, "Non-critical error in extractAndStoreMemories (agent route)");
+        } else if (sourceMessageId && await isMemoryExtractionEnabled(userId)) {
+          extractAndStoreMemories(userId, message, "message:" + sourceMessageId, observedAt).catch(() => {
+            logger.warn("Non-critical error in extractAndStoreMemories (agent route)");
           });
         }
       } catch (err) {
