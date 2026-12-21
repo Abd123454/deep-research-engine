@@ -12,6 +12,7 @@ import * as Sentry from "@sentry/nextjs";
 
 
 import type { Database as SqliteDatabase } from "better-sqlite3";
+import { PrismaPg } from "@prisma/adapter-pg";
 import path from "path";
 import fs from "fs";
 import type { PrismaClient } from "../generated/prisma/client";
@@ -32,7 +33,11 @@ let prismaClient: PrismaClient | null = null;
 async function getPrisma(): Promise<PrismaClient | null> {
   if (prismaClient) return prismaClient;
   const { PrismaClient } = await import("../generated/prisma/client");
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString?.startsWith("postgresql://")) return null;
+  const adapter = new PrismaPg({ connectionString });
   prismaClient = new PrismaClient({
+    adapter,
     log: process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
   });
   return prismaClient;
