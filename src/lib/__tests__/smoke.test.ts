@@ -1,7 +1,10 @@
 import { describe, it, expect } from "vitest";
 
 const NVIDIA_KEY = process.env.NVIDIA_API_KEY;
-const nvidiaSuite = NVIDIA_KEY ? describe : describe.skip;
+// Live tests transmit requests to third parties and require explicit opt-in.
+const liveSmoke = process.env.RUN_LIVE_SMOKE_TESTS === "1";
+const nvidiaSuite = liveSmoke && NVIDIA_KEY ? describe : describe.skip;
+const searchSuite = liveSmoke ? describe : describe.skip;
 
 nvidiaSuite("smoke: real NVIDIA NIM LLM", () => {
   it("returns a completion from the primary model", async () => {
@@ -14,19 +17,14 @@ nvidiaSuite("smoke: real NVIDIA NIM LLM", () => {
         max_tokens: 10, temperature: 0,
       }),
     });
-    // NVIDIA API can be flaky (500s, rate limits). Skip gracefully if down.
-    if (!res.ok) {
-      console.log(`[smoke] NVIDIA API returned ${res.status} — skipping (external service issue)`);
-      return; // Don't fail the test suite for external API issues.
-    }
+    expect(res.ok, `NVIDIA API returned ${res.status}`).toBe(true);
     const data = await res.json();
     expect(data.choices[0].message.content).toBeTruthy();
   }, 30000);
 });
 
-describe("smoke: DuckDuckGo search (no key needed)", () => {
+searchSuite("smoke: DuckDuckGo search (no key needed)", () => {
   it("returns results for a simple query", async () => {
-    try {
       const res = await fetch(
         "https://html.duckduckgo.com/html/",
         {
@@ -40,8 +38,5 @@ describe("smoke: DuckDuckGo search (no key needed)", () => {
         }
       );
       expect(res.ok).toBe(true);
-    } catch (err) {
-      console.warn("DDG unreachable, skipping:", err);
-    }
   }, 20000);
 });
