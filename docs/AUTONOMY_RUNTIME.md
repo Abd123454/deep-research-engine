@@ -1,3 +1,5 @@
+> **Review note:** this describes recurring research, not a complete personal agent or confirmed notification delivery. See [current status](review_2026_12_23/01_STATUS_AND_GAPS_AR.md).
+
 # Quaesitor Autonomy Runtime v1
 
 ## Scope

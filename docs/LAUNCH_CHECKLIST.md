@@ -1,3 +1,5 @@
+> **Historical checklist:** version and validation claims below require fresh verification; this is not current launch approval. See [current review](review_2026_12_23/03_VALIDATION_AND_ROADMAP_AR.md).
+
 # Pre-Launch Checklist — Quaesitor v4.0.0
 
 > Verify every box is checked before tagging `v4.0.0` and pushing the
