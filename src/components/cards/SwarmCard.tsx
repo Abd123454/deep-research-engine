@@ -145,12 +145,20 @@ export const SwarmCard = React.memo(function SwarmCard({ task }: SwarmCardProps)
 
   React.useEffect(() => {
     let cancelled = false;
+    const abortController = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let readerCancel: Promise<void> | undefined;
+    const cancelReader = () => {
+      if (reader) return (readerCancel ??= reader.cancel());
+      return Promise.resolve();
+    };
     (async () => {
       try {
         const res = await fetch("/api/swarm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ task }),
+          signal: abortController.signal,
         });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
@@ -159,7 +167,7 @@ export const SwarmCard = React.memo(function SwarmCard({ task }: SwarmCardProps)
           }
           return;
         }
-        const reader = res.body?.getReader();
+        reader = res.body?.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         if (reader) {
@@ -186,11 +194,17 @@ export const SwarmCard = React.memo(function SwarmCard({ task }: SwarmCardProps)
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : "Request failed");
       } finally {
+        if (reader) {
+          try { await cancelReader(); } catch { /* aborted */ }
+          finally { reader.releaseLock(); }
+        }
         if (!cancelled) setDone(true);
       }
     })();
     return () => {
       cancelled = true;
+      abortController.abort();
+      void cancelReader().catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -461,3 +475,4 @@ export const SwarmCard = React.memo(function SwarmCard({ task }: SwarmCardProps)
     </motion.div>
   );
 });
+

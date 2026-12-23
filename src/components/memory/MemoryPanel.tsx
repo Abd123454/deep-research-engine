@@ -50,7 +50,8 @@ export function MemoryPanel({ open, onClose }: { open: boolean; onClose: () => v
   }, [open]);
 
   async function deleteMemory(id: string) {
-    await fetch(`/api/memories/${id}`, { method: "DELETE" });
+    const response = await fetch(`/api/memories/${id}`, { method: "DELETE" });
+    if (!response.ok) return;
     setMemories((prev) => prev.filter((m) => m.id !== id));
   }
 

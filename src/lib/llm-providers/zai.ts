@@ -210,6 +210,7 @@ export class ZAIProvider implements LLMProviderInterface {
     opts: LLMCompletionOptions,
     model: string
   ): Promise<LLMCompletionResult> {
+    if (opts.signal) throw new Error("Z.AI SDK does not support cancellable requests");
     const client = await loadZAISdk();
 
     const body: Record<string, unknown> = {
@@ -243,6 +244,7 @@ export class ZAIProvider implements LLMProviderInterface {
   }
 
   async smart(opts: LLMCompletionOptions): Promise<LLMCompletionResult> {
+    if (opts.signal) throw new Error("Z.AI SDK does not support cancellable requests");
     let lastErr: unknown;
     // smart() iterates over the full model list. The SDK currently exposes
     // glm-4-plus as the strongest; we try it first, then any fallbacks
@@ -267,7 +269,9 @@ export class ZAIProvider implements LLMProviderInterface {
   }
 
   async fast(opts: LLMCompletionOptions): Promise<LLMCompletionResult> {
+    if (opts.signal) throw new Error("Z.AI SDK does not support cancellable requests");
     const fastModel = env("ZAI_FAST_MODEL", "glm-4-flash");
     return withRetry(() => this.completeSingle(opts, fastModel), 2);
   }
 }
+

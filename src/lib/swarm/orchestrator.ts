@@ -27,6 +27,7 @@
 // The dynamic subagent API (`createSubagent`, `assignTask`) also
 // lives there because it owns the process-local subagent registry.
 
+import { withDeadline } from "../abort-utils";
 import { getLLM, type LLMMessage } from "../llm-provider";
 import { logger } from "../logger";
 import type {
@@ -72,15 +73,19 @@ export function validateRole(role: unknown): role is AgentRole {
  * @returns 1-4 subtasks (id + description + role).
  */
 export async function planSwarm(
-  task: string
+  task: string,
+  signal?: AbortSignal,
 ): Promise<Subtask[]> {
+  signal?.throwIfAborted();
   const messages: LLMMessage[] = [
     { role: "system", content: PLAN_SYSTEM_PROMPT },
     { role: "user", content: `Task: ${task}\n\nBreak this into 2-4 subtasks for the swarm.` },
   ];
 
   const llm = await getLLM();
-  const result = await llm.fast({ messages, maxTokens: 800, temperature: 0.3, json: true });
+  signal?.throwIfAborted();
+  const result = await llm.fast({ messages, maxTokens: 800, temperature: 0.3, json: true, signal });
+  signal?.throwIfAborted();
   const content = result.content.trim();
 
   // Extract JSON (tolerate markdown fences).
@@ -132,8 +137,10 @@ export async function planSwarm(
 export async function synthesizeSwarm(
   task: string,
   workerOutputs: Array<{ role: AgentRole; subtask: string; output: string }>,
-  emit: SwarmEventEmitter
+  emit: SwarmEventEmitter,
+  signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted();
   emit({ type: "synth_start" });
 
   const workerSummary = workerOutputs
@@ -149,32 +156,34 @@ export async function synthesizeSwarm(
   ];
 
   const llm = await getLLM();
+  signal?.throwIfAborted();
   let finalReport = "";
-  await llm.smart({
-    messages,
-    maxTokens: 3000,
-    temperature: 0.5,
-    stream: true,
-    onToken: (token: string) => {
-      finalReport += token;
-      emit({ type: "synth_token", token });
-    },
-  });
-
-  return finalReport;
+  let active = true;
+  try {
+    await llm.smart({
+      signal,
+      messages,
+      maxTokens: 3000,
+      temperature: 0.5,
+      stream: true,
+      onToken: (token: string) => {
+        if (!active || signal?.aborted) return;
+        finalReport += token;
+        emit({ type: "synth_token", token });
+      },
+    });
+    signal?.throwIfAborted();
+    return finalReport;
+  } finally {
+    active = false;
+  }
 }
 
 // ---------- Timeout helper (used by runSwarm in swarm.ts) ----------
 
-/** Wrap a promise with a timeout. Returns the result or throws on timeout. */
-export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms)
-    ),
-  ]);
-}
+/** Callback form is mandatory so cancellation is installed BEFORE work starts. */
+export const withTimeout = withDeadline;
+export const PLAN_TIMEOUT_MS = 60_000;
 
 // Per-phase timeout budgets. Exported so `runSwarm` (in `swarm.ts`) can
 // use them without duplicating the values, and so tests can assert the
@@ -185,3 +194,4 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): 
 // room for 3-5 search → read → extract cycles.
 export const WORKER_TIMEOUT_MS = 180_000; // 180s per worker
 export const SYNTH_TIMEOUT_MS = 120_000; // 120s for synthesis
+

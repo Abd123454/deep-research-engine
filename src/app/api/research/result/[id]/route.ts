@@ -18,7 +18,7 @@ export async function GET(
 
   const userId = getUserId(req);
   const { id } = await params;
-  const job = getJob(id);
+  const job = getJob(id, userId);
   if (!job) {
     return NextResponse.json(
       { ok: false, error: "Job not found." },
@@ -39,3 +39,4 @@ export async function GET(
 
   return NextResponse.json({ ok: true, job: toPublicJob(job) });
 }
+

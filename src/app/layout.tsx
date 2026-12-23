@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Fraunces, Newsreader, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as SonnerToaster } from "@/components/ui/sonner";
@@ -10,31 +9,6 @@ import { CookieConsent } from "@/components/CookieConsent";
 import { FeedbackWidget } from "@/components/FeedbackWidget";
 import { InstallPrompt } from "@/components/pwa/InstallPrompt";
 import { OfflineIndicator } from "@/components/pwa/OfflineIndicator";
-
-// P-PERF: reduced from 4 fonts to 3 — DM_Sans was redundant with
-// Newsreader for body text. Each next/font/google import triggers a
-// separate @font-face round-trip; cutting to 3 saves ~150ms on first
-// paint. JetBrains_Mono is kept because code blocks need it.
-const fraunces = Fraunces({
-  variable: "--font-display",
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  display: "swap",
-});
-
-const newsreader = Newsreader({
-  variable: "--font-body",
-  subsets: ["latin"],
-  weight: ["400", "500", "600"],
-  style: ["normal", "italic"],
-  display: "swap",
-});
-
-const jetbrainsMono = JetBrains_Mono({
-  variable: "--font-mono",
-  subsets: ["latin"],
-  display: "swap",
-});
 
 export const metadata: Metadata = {
   title: "Quaesitor — Self-hosted AI Workstation",
@@ -62,7 +36,12 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body
-        className={`${fraunces.variable} ${newsreader.variable} ${jetbrainsMono.variable} antialiased bg-background text-foreground`}
+        className="antialiased bg-background text-foreground"
+        style={{
+          "--font-display": "Georgia, serif",
+          "--font-body": "system-ui, sans-serif",
+          "--font-mono": "ui-monospace, monospace",
+        } as React.CSSProperties}
       >
         <ThemeProvider
           attribute="class"

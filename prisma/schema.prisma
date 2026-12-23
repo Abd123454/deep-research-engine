@@ -36,6 +36,9 @@ model User {
   documents      DocumentRecord[]
   preferences    UserPreference?
   memories       LongTermMemory[]
+  memorySuppressions MemorySuppression[]
+  memoryWriteBarrier MemoryWriteBarrier?
+  memoryProvenance MemoryProvenance[]
   projects       Project[]
   subscriptions  Subscription[]
   usageRecords   UsageRecord[]
@@ -139,9 +142,23 @@ model LongTermMemory {
   lastAccessed DateTime?
   accessCount  Int      @default(0)
 
+  sourceKind   String @default("legacy") @map("source_kind")
+  sourceRef    String? @map("source_ref")
+  observedAt   String? @map("observed_at")
+  validUntil   String? @map("valid_until")
+  retainUntil  String? @map("retain_until")
+  sensitivity  String @default("private")
+  memoryStatus String @default("pending") @map("memory_status")
+  claimKey     String? @map("claim_key")
+  revision     Int @default(1)
+  updatedAt    String? @map("updated_at")
+
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  provenance MemoryProvenance[]
   @@index([userId])
+  @@index([userId, memoryStatus, claimKey], map: "memory_lifecycle_owner")
+  @@index([retainUntil], map: "memory_lifecycle_retention")
   @@map("long_term_memories")
 }
 
@@ -386,4 +403,30 @@ model SecurityAuditLog {
   @@index([event])
   @@index([createdAt])
   @@map("security_audit_log")
+}
+
+model MemorySuppression {
+  userId String @map("user_id")
+  fingerprint String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@id([userId, fingerprint])
+  @@map("memory_suppressions")
+}
+model MemoryWriteBarrier {
+  userId String @id @map("user_id")
+  blockedBefore String @map("blocked_before")
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@map("memory_write_barriers")
+}
+model MemoryProvenance {
+  userId String @map("user_id")
+  memoryId String @map("memory_id")
+  revision Int
+  sourceKind String @map("source_kind")
+  sourceRef String? @map("source_ref")
+  observedAt String? @map("observed_at")
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  memory LongTermMemory @relation(fields: [memoryId], references: [id], onDelete: Cascade)
+  @@id([userId, memoryId, revision])
+  @@map("memory_provenance")
 }

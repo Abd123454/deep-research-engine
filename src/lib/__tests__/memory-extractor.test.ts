@@ -3,7 +3,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Mock LLM.
-const mockSmart = vi.fn();
+const { mockSmart, mockWrite } = vi.hoisted(() => ({ mockSmart: vi.fn(), mockWrite: vi.fn(async (_owner: string, items: unknown[]) => ({ stored: items.length, memories: [] })) }));
 vi.mock("../llm-provider", () => ({
   getLLM: vi.fn(async () => ({
     provider: "nvidia",
@@ -35,7 +35,12 @@ vi.mock("../db", () => ({
   getPrismaDb: vi.fn(async () => null),
 }));
 
-import { extractMemories, storeMemories, getMemories } from "../memory-extractor";
+vi.mock("../memory-lifecycle", () => ({
+  writePersonalMemories: mockWrite,
+  listPersonalMemories: vi.fn(async () => []),
+  erasePersonalMemory: vi.fn(async () => false),
+}));
+import { extractMemories, storeMemories, storeExplicitMemory, getMemories } from "../memory-extractor";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -108,7 +113,7 @@ describe("extractMemories", () => {
 
 describe("storeMemories", () => {
   it("stores memories and returns count", async () => {
-    const result = await storeMemories(null, [
+    const result = await storeMemories("test-user", [
       { type: "fact", content: "Test fact", confidence: 0.9 },
       { type: "preference", content: "Test pref", confidence: 0.8 },
     ]);
@@ -116,19 +121,29 @@ describe("storeMemories", () => {
   });
 
   it("returns 0 for empty memories array", async () => {
-    const result = await storeMemories(null, []);
+    const result = await storeMemories("test-user", []);
     expect(result).toBe(0);
+  });
+});
+
+describe("storeExplicitMemory", () => {
+  it("treats a direct remember command as one-item consent for recall", async () => {
+    mockWrite.mockResolvedValueOnce({ stored: 1, memories: [{} as never] });
+    expect(await storeExplicitMemory("test-user", "User prefers Arabic" )).toBe(true);
+    expect(mockWrite).toHaveBeenCalledWith("test-user", [expect.objectContaining({
+      type: "fact", content: "User prefers Arabic", confidence: 1, sensitivity: "personal",
+    })], "explicit", undefined, expect.any(String));
   });
 });
 
 describe("getMemories", () => {
   it("returns array of memories", async () => {
-    const result = await getMemories(null);
+    const result = await getMemories("test-user");
     expect(Array.isArray(result)).toBe(true);
   });
 
   it("filters by type when provided", async () => {
-    const result = await getMemories(null, "fact");
+    const result = await getMemories("test-user", "fact");
     expect(Array.isArray(result)).toBe(true);
   });
 });

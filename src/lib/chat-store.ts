@@ -35,7 +35,15 @@ export async function getOrCreateConversation(
   userId: string,
   firstMessage: string
 ): Promise<string> {
-  if (conversationId) return conversationId;
+  if (conversationId) {
+    if (isPostgresAvailable()) {
+      const prisma = await getPrismaDb();
+      if (!prisma || !await prisma.conversation.findFirst({ where: { id: conversationId, userId }, select: { id: true } })) throw new Error("Conversation not found.");
+    } else if (!getDb().prepare("SELECT id FROM conversations WHERE id=? AND user_id=?").get(conversationId, userId)) {
+      throw new Error("Conversation not found.");
+    }
+    return conversationId;
+  }
 
   const id = crypto.randomUUID();
   const title = firstMessage.slice(0, 50);
@@ -60,6 +68,7 @@ export async function getOrCreateConversation(
     }
   }
 
+  if (isPostgresAvailable()) throw new Error("Conversation storage unavailable.");
   // SQLite fallback.
   try {
     const db = getDb();
@@ -87,7 +96,7 @@ export async function saveMessage(
   content: string,
   tokensUsed?: number,
   modelUsed?: string
-): Promise<void> {
+): Promise<string | null> {
   const id = crypto.randomUUID();
   if (isPostgresAvailable()) {
     try {
@@ -96,7 +105,7 @@ export async function saveMessage(
         await prisma.message.create({
           data: { id, conversationId, role, content, tokensUsed: tokensUsed || 0, modelUsed },
         });
-        return;
+        return id;
       }
     } catch (err) {
       // Non-critical: Postgres message insert failed. Fall through to SQLite
@@ -108,11 +117,13 @@ export async function saveMessage(
       );
     }
   }
+  if (isPostgresAvailable()) return null; // no split-brain message provenance
   try {
     const db = getDb();
     db.prepare("INSERT INTO messages (id, conversation_id, role, content, tokens_used, model_used) VALUES (?, ?, ?, ?, ?, ?)").run(
       id, conversationId, role, content, tokensUsed || 0, modelUsed || null
     );
+    return id;
   } catch (err) {
     // Non-critical: SQLite message insert failed. The chat response is still
     // returned to the user — only the persistence layer is degraded.
@@ -121,6 +132,7 @@ export async function saveMessage(
       { module: "chat-store", err: err instanceof Error ? err.message : String(err) },
       "saveMessage: SQLite insert failed"
     );
+    return null;
   }
 }
 

@@ -18,7 +18,7 @@ import type { RetrieverType, SearchResultItem } from "./types";
 import { envBool } from "./env";
 import { rankSourcesWithMinimum } from "./source-quality";
 import { logger } from "./logger";
-import { withAbortSignal } from "./abort-utils";
+import { withAbortSignal, abortableDelay } from "./abort-utils";
 
 export function getRetriever(): RetrieverType {
   return "duckduckgo";
@@ -28,7 +28,7 @@ function safeHost(url: string): string {
   try { return new URL(url).hostname; } catch { return ""; }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 
 // Rotate User-Agents to reduce CAPTCHA triggering.
 const USER_AGENTS = [
@@ -217,11 +217,13 @@ async function ddgHtmlSearch(
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     // Check for user cancellation before each attempt (including sleeps).
-    if (userSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+    userSignal?.throwIfAborted();
     try {
-      if (attempt > 0) await sleep(1500 + Math.random() * 1500);
+      if (attempt > 0) await abortableDelay(1500 + Math.random() * 1500, userSignal);
       // Re-check after sleep — user may have cancelled during the wait.
-      if (userSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+      userSignal?.throwIfAborted();
+
+      userSignal?.throwIfAborted();
 
       const res = await fetch(url, {
         method: "POST",
@@ -236,12 +238,14 @@ async function ddgHtmlSearch(
         signal: withAbortSignal(userSignal, 12000),
       });
 
-      if (!res.ok) throw new Error(`DDG HTML ${res.status}`);
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); userSignal?.throwIfAborted(); throw new Error(`DDG HTML ${res.status}`); }
       const html = await res.text();
+      userSignal?.throwIfAborted();
       if (looksLikeCaptcha(html)) throw new Error("DDG CAPTCHA (html)");
 
       return parseHtmlResults(html, num);
     } catch (err) {
+      userSignal?.throwIfAborted();
       if (attempt < retries) continue;
       throw err;
     }
@@ -300,10 +304,13 @@ async function ddgLiteSearch(
   num: number,
   userSignal?: AbortSignal
 ): Promise<SearchResultItem[]> {
+  userSignal?.throwIfAborted();
   const url = "https://lite.duckduckgo.com/lite/";
   const body = new URLSearchParams({
     q: query, kp: "-2", kl: "us-en", df: "", k1: "-1",
   });
+
+  userSignal?.throwIfAborted();
 
   const res = await fetch(url, {
     method: "POST",
@@ -318,8 +325,13 @@ async function ddgLiteSearch(
     signal: withAbortSignal(userSignal, 12000),
   });
 
-  if (!res.ok) throw new Error(`DDG lite ${res.status}`);
+  if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      userSignal?.throwIfAborted();
+      throw new Error(`DDG lite ${res.status}`);
+    }
   const html = await res.text();
+  userSignal?.throwIfAborted();
   if (looksLikeCaptcha(html)) throw new Error("DDG CAPTCHA (lite)");
 
   const results: SearchResultItem[] = [];
@@ -360,6 +372,7 @@ async function ddgJsonSearch(
   num: number,
   userSignal?: AbortSignal
 ): Promise<SearchResultItem[]> {
+  userSignal?.throwIfAborted();
   const res = await fetch(
     `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&kp=-2`,
     {
@@ -367,7 +380,11 @@ async function ddgJsonSearch(
       signal: withAbortSignal(userSignal, 10000),
     }
   );
-  if (!res.ok) throw new Error(`DDG JSON ${res.status}`);
+  if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      userSignal?.throwIfAborted();
+      throw new Error(`DDG JSON ${res.status}`);
+    }
   const data = (await res.json()) as {
     RelatedTopics?: Array<
       | { FirstURL?: string; Text?: string }
@@ -439,8 +456,9 @@ async function wikipediaSearch(
     `&limit=${num}&namespace=0&format=json&origin=*`;
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (userSignal?.aborted) throw new DOMException("Aborted", "AbortError");
+    userSignal?.throwIfAborted();
     try {
+      userSignal?.throwIfAborted();
       const res = await fetch(url, {
         headers: {
           "User-Agent": WIKI_UA,
@@ -449,10 +467,12 @@ async function wikipediaSearch(
         signal: withAbortSignal(userSignal, 10000),
       });
       if (res.status === 429 && attempt === 0) {
-        await sleep(2000);
+        await res.body?.cancel().catch(() => {});
+        userSignal?.throwIfAborted();
+        await abortableDelay(2000, userSignal);
         continue;
       }
-      if (!res.ok) throw new Error(`Wikipedia ${res.status}`);
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); userSignal?.throwIfAborted(); throw new Error(`Wikipedia ${res.status}`); }
       const data = (await res.json()) as [
         string,
         string[],
@@ -478,8 +498,9 @@ async function wikipediaSearch(
       }
       return results;
     } catch (err) {
+      userSignal?.throwIfAborted();
       if (attempt === 0) {
-        await sleep(1500);
+        await abortableDelay(1500, userSignal);
         continue;
       }
       throw err;
@@ -500,6 +521,7 @@ async function githubSearch(
   const url =
     `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}` +
     `&sort=stars&order=desc&per_page=${Math.min(num, 10)}`;
+  userSignal?.throwIfAborted();
   const res = await fetch(url, {
     headers: {
       "User-Agent": "Quaesitor/1.0 (self-hosted)",
@@ -507,7 +529,11 @@ async function githubSearch(
     },
     signal: withAbortSignal(userSignal, 10000),
   });
-  if (!res.ok) throw new Error(`GitHub ${res.status}`);
+  if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      userSignal?.throwIfAborted();
+      throw new Error(`GitHub ${res.status}`);
+    }
   const data = (await res.json()) as {
     items?: Array<{
       html_url?: string;
@@ -554,6 +580,7 @@ async function duckduckgoSearch(
   num: number,
   userSignal?: AbortSignal
 ): Promise<SearchResultItem[]> {
+  userSignal?.throwIfAborted();
   const errors: string[] = [];
   let ddgResults: SearchResultItem[] = [];
 
@@ -563,6 +590,7 @@ async function duckduckgoSearch(
     if (r.length > 0) ddgResults = r;
     else errors.push("html: 0 results");
   } catch (err) {
+    userSignal?.throwIfAborted();
     errors.push(`html: ${err instanceof Error ? err.message : String(err)}`);
   }
 
@@ -573,6 +601,7 @@ async function duckduckgoSearch(
       if (r.length > 0) ddgResults = [...ddgResults, ...r];
       else errors.push("lite: 0 results");
     } catch (err) {
+      userSignal?.throwIfAborted();
       errors.push(`lite: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -584,6 +613,7 @@ async function duckduckgoSearch(
       if (r.length > 0) ddgResults = [...ddgResults, ...r];
       else errors.push("json: 0 results");
     } catch (err) {
+      userSignal?.throwIfAborted();
       errors.push(`json: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -609,6 +639,7 @@ async function duckduckgoSearch(
       const r = await wikipediaSearch(kw, num, userSignal);
       if (r.length > 0) wikiResults = [...wikiResults, ...r];
     } catch (err) {
+      userSignal?.throwIfAborted();
       errors.push(`wiki(${kw}): ${err instanceof Error ? err.message : String(err)}`);
       break; // rate-limited or network — stop trying Wikipedia.
     }
@@ -622,6 +653,7 @@ async function duckduckgoSearch(
   try {
     ghResults = await githubSearch(toPrimaryTopic(query), Math.min(num, 5), userSignal);
   } catch (err) {
+    userSignal?.throwIfAborted();
     errors.push(`github: ${err instanceof Error ? err.message : String(err)}`);
   }
 
@@ -644,6 +676,7 @@ async function duckduckgoSearch(
     );
   }
 
+  userSignal?.throwIfAborted();
   return combined;
 }
 
@@ -652,7 +685,9 @@ export async function searchWeb(
   num: number,
   signal?: AbortSignal
 ): Promise<SearchResultItem[]> {
+  signal?.throwIfAborted();
   const raw = await duckduckgoSearch(query, num, signal);
+  signal?.throwIfAborted();
 
   // Rank sources by quality (tier1 academic/gov first, tier3 last).
   // Weak sources (< 30 score) are dropped, with a minimum of 3 results
@@ -688,3 +723,4 @@ export async function searchWeb(
 }
 
 export { duckduckgoSearch, wikipediaSearch, githubSearch };
+

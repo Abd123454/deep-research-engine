@@ -118,10 +118,13 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const conversationId = await getOrCreateConversation(body.conversationId || null, userId, message);
+  const observedAt = new Date().toISOString();
+  let conversationId: string;
+  try { conversationId = await getOrCreateConversation(body.conversationId || null, userId, message); }
+  catch { return Response.json({ error: "Conversation not found." }, { status: 404 }); }
 
   // Save user message.
-  await saveMessage(conversationId, "user", message);
+  const sourceMessageId = await saveMessage(conversationId, "user", message);
   trackEvent(userId, "chat_message_sent", { conversationId, messageLength: message.length });
 
   // Get conversation history.
@@ -244,13 +247,13 @@ export async function POST(req: NextRequest) {
         // the captured content directly. The user's explicit ask counts as
         // consent for that one memory, regardless of the global opt-in.
         const memoryCmd = detectMemoryCommand(message);
-        if (memoryCmd.isMemoryCommand && memoryCmd.content) {
-          storeExplicitMemory(userId, memoryCmd.content).catch((err: unknown) => {
-            logger.warn({ err }, "Non-critical error in storeExplicitMemory (chat route)");
+        if (sourceMessageId && memoryCmd.isMemoryCommand && memoryCmd.content) {
+          storeExplicitMemory(userId, memoryCmd.content, "message:" + sourceMessageId, observedAt).catch(() => {
+            logger.warn("Non-critical error in storeExplicitMemory (chat route)");
           });
-        } else if (await isMemoryExtractionEnabled(userId)) {
-          extractAndStoreMemories(userId, `user: ${message}\nassistant: ${result.content}`).catch((err: unknown) => {
-            logger.warn({ err }, "Non-critical error in extractAndStoreMemories (chat route)");
+        } else if (sourceMessageId && await isMemoryExtractionEnabled(userId)) {
+          extractAndStoreMemories(userId, message, "message:" + sourceMessageId, observedAt).catch(() => {
+            logger.warn("Non-critical error in extractAndStoreMemories (chat route)");
           });
         }
       } catch (err) {

@@ -27,7 +27,7 @@ export interface AgentTool {
   name: string;
   description: string;
   parameters: ToolParameter[];
-  execute: (params: Record<string, unknown>) => Promise<ToolResult>;
+  execute: (params: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>;
 }
 
 export interface ToolResult {
@@ -46,12 +46,14 @@ const runCodeTool: AgentTool = {
     { name: "language", type: "string", description: "Programming language: 'javascript' or 'python'", required: true },
     { name: "code", type: "string", description: "The code to execute", required: true },
   ],
-  async execute(params: Record<string, unknown>): Promise<ToolResult> {
+  async execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
+    signal?.throwIfAborted();
     const language = String(params.language || "");
     const code = String(params.code || "");
     if (!code) return { tool: "run_code", success: false, output: "No code provided." };
 
-    const result: CodeResult = await runCode(language, code);
+    const result: CodeResult = await (signal ? runCode(language, code, signal) : runCode(language, code));
+    signal?.throwIfAborted();
     if (result.success) {
       return {
         tool: "run_code",
@@ -80,13 +82,15 @@ const webSearchTool: AgentTool = {
     { name: "query", type: "string", description: "Search query", required: true },
     { name: "num_results", type: "number", description: "Number of results (default: 5, max: 10)", required: false },
   ],
-  async execute(params: Record<string, unknown>): Promise<ToolResult> {
+  async execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
+    signal?.throwIfAborted();
     const query = String(params.query || "");
     const num = Math.min(Number(params.num_results || 5), 10);
     if (!query) return { tool: "web_search", success: false, output: "No query provided." };
 
     try {
-      const results: SearchResultItem[] = await searchWeb(query, num);
+      const results: SearchResultItem[] = await (signal ? searchWeb(query, num, signal) : searchWeb(query, num));
+      signal?.throwIfAborted();
       const formatted = results
         .map((r, i) => `[${i + 1}] ${r.name}\n    ${r.url}\n    ${r.snippet}`)
         .join("\n\n");
@@ -97,6 +101,7 @@ const webSearchTool: AgentTool = {
         data: results,
       };
     } catch (err) {
+      signal?.throwIfAborted();
       return {
         tool: "web_search",
         success: false,
@@ -114,7 +119,8 @@ const readFileTool: AgentTool = {
   parameters: [
     { name: "document_id", type: "string", description: "The document ID to read", required: true },
   ],
-  async execute(params: Record<string, unknown>): Promise<ToolResult> {
+  async execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
+    signal?.throwIfAborted();
     const docId = String(params.document_id || "");
     if (!docId) return { tool: "read_file", success: false, output: "No document ID provided." };
 
@@ -125,9 +131,15 @@ const readFileTool: AgentTool = {
     }
 
     try {
-      const res = await fetch(`http://localhost:3000/api/documents/${docId}`);
-      if (!res.ok) return { tool: "read_file", success: false, output: `Document not found (${res.status}).` };
+      const res = await fetch(`http://localhost:3000/api/documents/${docId}`, { signal });
+      signal?.throwIfAborted();
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        signal?.throwIfAborted();
+        return { tool: "read_file", success: false, output: `Document not found (${res.status}).` };
+      }
       const data = await res.json();
+      signal?.throwIfAborted();
       const text = data.document?.text || "";
       return {
         tool: "read_file",
@@ -136,6 +148,7 @@ const readFileTool: AgentTool = {
         data: { title: data.document?.title, textLength: data.document?.textLength },
       };
     } catch (err) {
+      signal?.throwIfAborted();
       return {
         tool: "read_file",
         success: false,
@@ -155,7 +168,9 @@ const deviceControlTool: AgentTool = {
     { name: "action", type: "string", description: "The device action to perform", required: true },
     { name: "params", type: "string", description: "Action parameters as a JSON object (path, command, etc.) — pass a JSON-encoded string", required: false },
   ],
-  async execute(params: Record<string, unknown>): Promise<ToolResult> {
+  async execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
+    signal?.throwIfAborted();
+    if (signal) return { tool: "device_control", success: false, output: "Unavailable in cancellable runs: synchronous device backend." };
     const action = String(params.action || "");
     if (!action) {
       return { tool: "device_control", success: false, output: "No action provided." };
@@ -278,10 +293,14 @@ export function detectToolCall(response: string): ToolCall | null {
 
 // ---------- Execute Tool Call ----------
 
-export async function executeToolCall(call: ToolCall): Promise<ToolResult> {
+export async function executeToolCall(call: ToolCall, signal?: AbortSignal): Promise<ToolResult> {
+  signal?.throwIfAborted();
   const tool = getTool(call.tool);
   if (!tool) {
     return { tool: call.tool, success: false, output: `Unknown tool: ${call.tool}` };
   }
-  return tool.execute(call.params);
+  const result = await (signal ? tool.execute(call.params, signal) : tool.execute(call.params));
+  signal?.throwIfAborted();
+  return result;
 }
+

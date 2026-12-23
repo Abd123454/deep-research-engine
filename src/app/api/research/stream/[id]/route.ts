@@ -35,7 +35,7 @@ export async function GET(
 
   const userId = getUserId(req);
   const { id } = await params;
-  const job = getJob(id);
+  const job = getJob(id, userId);
   if (!job) {
     return new NextResponse(JSON.stringify({ ok: false, error: "Job not found." }), {
       status: 404,
@@ -112,7 +112,7 @@ export async function GET(
           return;
         }
 
-        const current = getJob(id);
+        const current = getJob(id, userId);
         if (!current) {
           send("error", { ok: false, error: "Job evicted from memory." });
           cleanup();
@@ -191,3 +191,4 @@ export async function GET(
     },
   });
 }
+

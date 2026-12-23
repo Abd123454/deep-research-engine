@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import { config } from "dotenv";
+import { fileURLToPath } from "node:url";
 
 // Load .env + .env.local so smoke tests can access real API keys.
 config({ path: ".env.local" });
@@ -10,6 +11,7 @@ config({ path: ".env" });
 process.env.ENABLE_CODE_EXEC = "true";
 
 export default defineConfig({
+  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
     include: ["**/__tests__/**/*.test.ts"],
     css: false,
@@ -58,3 +60,4 @@ export default defineConfig({
     postcss: { plugins: [] },
   } as never,
 });
+

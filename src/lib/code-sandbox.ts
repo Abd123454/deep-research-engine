@@ -27,6 +27,7 @@
  */
 
 import { logger } from "./logger";
+import { CleanupUncertainError } from "./abort-utils";
 import { isDockerAvailable, runCodeDocker } from "./code-sandbox-docker";
 
 export interface CodeResult {
@@ -103,7 +104,8 @@ const DOCKER_REQUIRED_ERROR =
  *   3. If Docker is NOT available → return a hard Docker-required
  *      error. There is NO vm fallback.
  */
-export async function runCode(language: string, code: string): Promise<CodeResult> {
+export async function runCode(language: string, code: string, signal?: AbortSignal): Promise<CodeResult> {
+  signal?.throwIfAborted();
   if (!CODE_EXEC_ENABLED) {
     return {
       success: false,
@@ -131,7 +133,8 @@ export async function runCode(language: string, code: string): Promise<CodeResul
 
   const start = Date.now();
 
-  const dockerOk = await isDockerAvailable();
+  const dockerOk = await (signal ? isDockerAvailable(signal) : isDockerAvailable());
+  signal?.throwIfAborted();
   if (!dockerOk) {
     // V2 audit fix: no vm fallback. Docker is required.
     return {
@@ -143,7 +146,8 @@ export async function runCode(language: string, code: string): Promise<CodeResul
   }
 
   try {
-    const result = await runCodeDocker(normalizedLang, code);
+    const result = await (signal ? runCodeDocker(normalizedLang, code, signal) : runCodeDocker(normalizedLang, code));
+    signal?.throwIfAborted();
     const output = result.stdout + (result.stderr ? "\n[stderr]\n" + result.stderr : "");
     return {
       success: result.exitCode === 0,
@@ -152,6 +156,8 @@ export async function runCode(language: string, code: string): Promise<CodeResul
       executionTimeMs: Date.now() - start,
     };
   } catch (err) {
+    if (err instanceof CleanupUncertainError) throw err;
+    signal?.throwIfAborted();
     // Docker failed mid-execution (container runtime error). No
     // fallback — surface the error to the caller.
     logger.warn(
@@ -166,3 +172,4 @@ export async function runCode(language: string, code: string): Promise<CodeResul
     };
   }
 }
+

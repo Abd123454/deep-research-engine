@@ -178,45 +178,9 @@ export function storeMemoryEdges(edges: Omit<MemoryEdge, "id" | "createdAt">[]):
 //
 // Column-name aliases map SQLite's snake_case to the camelCase shape
 // declared in MemoryNode/MemoryEdge, so the type assertion is honest.
-export function getMemoryGraph(userId: string, limit = 50): GraphData {
-  try {
-    const db = getDb();
-    ensureEdgesTable();
-    const nodes = db
-      .prepare(`
-        SELECT id, content, type, confidence, created_at as createdAt
-        FROM long_term_memories
-        WHERE user_id = ?
-        ORDER BY created_at DESC
-        LIMIT ?
-      `)
-      .all(userId, limit) as MemoryNode[];
-
-    const nodeIds = nodes.map((n) => n.id);
-    if (nodeIds.length === 0) return { nodes: [], edges: [] };
-
-    const placeholders = nodeIds.map(() => "?").join(",");
-    const edges = db
-      .prepare(`
-        SELECT id,
-               source_memory_id as sourceMemoryId,
-               target_memory_id as targetMemoryId,
-               relation_type as relationType,
-               weight,
-               created_at as createdAt
-        FROM memory_edges
-        WHERE source_memory_id IN (${placeholders}) OR target_memory_id IN (${placeholders})
-      `)
-      .all(...nodeIds, ...nodeIds) as MemoryEdge[];
-
-    return { nodes, edges };
-  } catch (err) {
-    logger.warn(
-      { module: "memory-graph", err: err instanceof Error ? err.message : String(err) },
-      "getMemoryGraph failed"
-    );
-    return { nodes: [], edges: [] };
-  }
+export function getMemoryGraph(_userId: string, _limit = 50): GraphData {
+  // Deprecated: graph API uses the authoritative lifecycle store.
+  return { nodes: [], edges: [] };
 }
 
 // BFS traversal from a starting set of memories. Returns the union of
@@ -229,52 +193,7 @@ export function getMemoryGraph(userId: string, limit = 50): GraphData {
 // so the LLM sees the surrounding context (e.g. a "supports" edge
 // pulls in corroborating evidence; a "contradicts" edge pulls in the
 // opposing claim).
-export function recallWithGraph(
-  userId: string,
-  startMemoryIds: string[],
-  depth = 2
-): string[] {
-  if (startMemoryIds.length === 0) return [];
-  // `userId` is accepted for API symmetry with getMemoryGraph; the
-  // memory_edges table doesn't carry a user_id (edges are global to
-  // their endpoints, which are already user-scoped), so we don't
-  // filter on it here. The parameter is reserved for a future
-  // per-user edge namespace if needed.
-  void userId;
-
-  const visited = new Set<string>(startMemoryIds);
-  const queue = [...startMemoryIds];
-  const result = [...startMemoryIds];
-
-  try {
-    const db = getDb();
-    const edgeLookup = db.prepare(`
-      SELECT target_memory_id as id FROM memory_edges WHERE source_memory_id = ?
-      UNION
-      SELECT source_memory_id as id FROM memory_edges WHERE target_memory_id = ?
-    `);
-
-    for (let d = 0; d < depth && queue.length > 0; d++) {
-      const currentBatch = queue.splice(0);
-      for (const memId of currentBatch) {
-        const edges = edgeLookup.all(memId, memId) as { id: string }[];
-        for (const edge of edges) {
-          if (!visited.has(edge.id)) {
-            visited.add(edge.id);
-            result.push(edge.id);
-            queue.push(edge.id);
-          }
-        }
-      }
-    }
-  } catch (err) {
-    // Graph traversal is a recall enhancement — if it fails, return
-    // just the start set so the caller still gets a useful answer.
-    logger.warn(
-      { module: "memory-graph", err: err instanceof Error ? err.message : String(err) },
-      "recallWithGraph failed — returning start set only"
-    );
-  }
-
-  return result;
+export function recallWithGraph(_userId: string, _startMemoryIds: string[], _depth = 2): string[] {
+  // Deprecated: never expand unverified legacy relations into prompt context.
+  return [];
 }

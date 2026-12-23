@@ -12,10 +12,12 @@ import * as Sentry from "@sentry/nextjs";
 
 
 import type { Database as SqliteDatabase } from "better-sqlite3";
+import { PrismaPg } from "@prisma/adapter-pg";
 import path from "path";
 import fs from "fs";
 import type { PrismaClient } from "../generated/prisma/client";
 import { logger } from "./logger";
+import { migrateMemorySqlite } from "./memory-schema";
 
 // ---------- Type exports ----------
 // The Prisma client is only imported when Postgres is available.
@@ -31,7 +33,11 @@ let prismaClient: PrismaClient | null = null;
 async function getPrisma(): Promise<PrismaClient | null> {
   if (prismaClient) return prismaClient;
   const { PrismaClient } = await import("../generated/prisma/client");
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString?.startsWith("postgresql://")) return null;
+  const adapter = new PrismaPg({ connectionString });
   prismaClient = new PrismaClient({
+    adapter,
     log: process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
   });
   return prismaClient;
@@ -68,6 +74,7 @@ function getSqlitePath(): string {
 }
 
 function initSqliteSchema(db: SqliteDatabase): void {
+  db.pragma("busy_timeout = 5000");
   db.pragma("journal_mode = WAL");
   db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -127,12 +134,86 @@ function initSqliteSchema(db: SqliteDatabase): void {
       sources TEXT,
       stats TEXT,
       verification_report TEXT,
+      config TEXT,
+      cancelled INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
       status TEXT DEFAULT 'queued',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_research_user ON research_jobs(user_id);
     CREATE INDEX IF NOT EXISTS idx_research_status ON research_jobs(status);
+
+    CREATE TABLE IF NOT EXISTS autonomy_settings (
+      user_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      max_runs_per_day INTEGER NOT NULL DEFAULT 3,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS autonomy_goals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      instruction TEXT NOT NULL,
+      interval_minutes INTEGER NOT NULL DEFAULT 1440,
+      status TEXT NOT NULL DEFAULT 'active',
+      next_run_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_autonomy_goals_due ON autonomy_goals(status, next_run_at);
+    CREATE INDEX IF NOT EXISTS idx_autonomy_goals_user ON autonomy_goals(user_id);
+    CREATE TABLE IF NOT EXISTS autonomy_runs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      goal_id TEXT NOT NULL,
+      research_job_id TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      error TEXT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_autonomy_runs_user_time ON autonomy_runs(user_id, started_at DESC);
+
+    -- Local, opt-in calendar source for the first proactive reminder path.
+    -- It is not an OAuth connector and never sends a message to an external provider.
+    CREATE TABLE IF NOT EXISTS autonomy_event_sources (
+      user_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY(user_id, source_id)
+    );
+    CREATE TABLE IF NOT EXISTS calendar_event_inbox (
+      user_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      event_version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      starts_at TEXT NOT NULL,
+      event_status TEXT NOT NULL CHECK(event_status IN ('confirmed','cancelled')),
+      observed_at TEXT NOT NULL,
+      processed_version INTEGER NOT NULL DEFAULT 0,
+      decision_reason TEXT,
+      PRIMARY KEY(user_id, source_id, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_calendar_inbox_pending ON calendar_event_inbox(user_id, processed_version, event_version);
+    CREATE TABLE IF NOT EXISTS internal_reminders (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      source_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      event_version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      starts_at TEXT NOT NULL,
+      remind_at TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('scheduled','cancelled','expired')),
+      decision_reason TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, source_id, event_id)
+    );
 
     CREATE TABLE IF NOT EXISTS documents (
       id TEXT PRIMARY KEY,
@@ -233,6 +314,20 @@ function initSqliteSchema(db: SqliteDatabase): void {
     CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
     CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
   `);
+
+  // Keep this additive so existing research databases can be opened in place.
+  // App and worker may initialize simultaneously on a cold deployment.
+  // Serialize the additive migration and re-read schema after acquiring the
+  // write lock so both processes can safely open the same shared file.
+  db.transaction(() => {
+    const researchColumns = new Set(
+      (db.pragma("table_info(research_jobs)") as Array<{ name: string }>).map((column) => column.name)
+    );
+    if (!researchColumns.has("config")) db.exec("ALTER TABLE research_jobs ADD COLUMN config TEXT");
+    if (!researchColumns.has("cancelled")) db.exec("ALTER TABLE research_jobs ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0");
+    if (!researchColumns.has("error")) db.exec("ALTER TABLE research_jobs ADD COLUMN error TEXT");
+  }).immediate();
+  migrateMemorySqlite(db);
 }
 
 // Dynamic import for better-sqlite3 (native addon — can't be bundled).
@@ -291,3 +386,4 @@ export async function getPrismaDb(): Promise<PrismaClient | null> {
 export function isPostgresAvailable(): boolean {
   return (process.env.DATABASE_URL || "").startsWith("postgresql://");
 }
+

@@ -1,0 +1,24 @@
+digraph Quaesitor {
+  graph [rankdir=TB, bgcolor="white", pad="0.22", nodesep="0.34", ranksep="0.44", splines=ortho, fontname="Noto Sans Arabic"];
+  node [shape=box, style="rounded,filled", fillcolor="#eef6f5", color="#3d7776", fontname="Noto Sans Arabic", fontsize=12, margin="0.20,0.12"];
+  edge [color="#437a7a", penwidth=1.35, arrowsize=0.75];
+  UI [label="واجهة عربية / API مصادق"];
+  IN [label="Event Inbox\nتحقق توقيع + إزالة تكرار"];
+  DB [label="PostgreSQL / مصدر الحقيقة\nGoals • Tasks • Policy • Audit"];
+  OUT [label="Outbox + BullMQ / Redis\nإشارات وجدولة وعمليات"];
+  RT [label="Runtime Workers\nContext • Decision • Plan • Budget"];
+  GW [label="Tool Gateway\nPolicy check • Idempotency • Abort"];
+  TOOLS [label="Research / Swarm / Connectors\nبحدود صلاحية لكل أداة"];
+  VER [label="Verifier + Action Ledger\nReceipt • حالة • مطابقة UNKNOWN"];
+  MEM [label="Memory + Notifications\nمصدر • خصوصية • quiet hours"];
+  UI -> IN;
+  IN -> DB;
+  DB -> OUT;
+  OUT -> RT;
+  RT -> GW;
+  GW -> TOOLS;
+  TOOLS -> VER;
+  VER -> DB [label="نتيجة موثقة", fontname="Noto Sans Arabic", fontsize=10];
+  VER -> MEM;
+  MEM -> UI [label="ملخص / سجل", fontname="Noto Sans Arabic", fontsize=10];
+}

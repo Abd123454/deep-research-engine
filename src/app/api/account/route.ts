@@ -1,3 +1,4 @@
+import { eraseAllPersonalMemories } from "@/lib/memory-lifecycle";
 // DELETE /api/account — GDPR Article 17 "Right to erasure".
 //
 // Deletes ALL data associated with the current user:
@@ -53,17 +54,21 @@ export async function DELETE(req: NextRequest) {
   let auditLogs = 0;
   let artifactStorage = 0;
 
+  // Run lifecycle erasure first: no false success if memory suppression fails.
+  try { memories = await eraseAllPersonalMemories(userId); }
+  catch { return NextResponse.json({ ok: false, error: "Failed to erase personal memory." }, { status: 503 }); }
+
   // ---------- Postgres path ----------
   if (isPostgresAvailable()) {
     try {
       const prisma = await getPrismaDb();
-      if (prisma) {
+      if (!prisma) throw new Error("Account storage unavailable.");
+      {
         // Use a transaction so we either delete everything or nothing.
         const result = await prisma.$transaction(async (tx) => {
           // Messages cascade from conversations, but we delete conversations
           // explicitly so we can count them.
           const conv = await tx.conversation.deleteMany({ where: { userId } });
-          const mem = await tx.longTermMemory.deleteMany({ where: { userId } });
           const job = await tx.researchJobRecord.deleteMany({ where: { userId } });
           const doc = await tx.documentRecord.deleteMany({ where: { userId } });
           // Connectors cascade from projects — but we count them first so the
@@ -78,7 +83,6 @@ export async function DELETE(req: NextRequest) {
 
           return {
             conversations: conv.count,
-            memories: mem.count,
             researchJobs: job.count,
             documents: doc.count,
             connectors: projectConnectors,
@@ -90,7 +94,6 @@ export async function DELETE(req: NextRequest) {
         });
 
         conversations = result.conversations;
-        memories = result.memories;
         researchJobs = result.researchJobs;
         documents = result.documents;
         connectors = result.connectors;
@@ -188,7 +191,7 @@ export async function DELETE(req: NextRequest) {
     // Messages cascade from conversations (FK ON DELETE CASCADE).
     conversations = run("DELETE FROM conversations WHERE user_id = ?", userId);
     // SQLite has no separate "messages" cleanup — they cascade.
-    memories = run("DELETE FROM long_term_memories WHERE user_id = ?", userId);
+    // Memory was removed through the lifecycle service before account cleanup.
     researchJobs = run("DELETE FROM research_jobs WHERE user_id = ?", userId);
     documents = run("DELETE FROM documents WHERE user_id = ?", userId);
     // Connectors cascade from projects (FK ON DELETE CASCADE).

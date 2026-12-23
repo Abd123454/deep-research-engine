@@ -7,6 +7,10 @@ import { Queue, Worker } from "bullmq";
 import IORedis from "ioredis";
 import { logger } from "./logger";
 
+const RESEARCH_WORKER_HEARTBEAT_PREFIX = "quaesitor:worker:research";
+const RESEARCH_WORKER_HEARTBEAT_TTL_SECONDS = 15;
+const AUTONOMY_QUEUE_NAME = "autonomy";
+
 let connection: IORedis | null = null;
 
 function getConnection(): IORedis | null {
@@ -29,11 +33,56 @@ export function isQueueAvailable(): boolean {
   return getConnection() !== null;
 }
 
+/** Worker heartbeats let the API reject a queued job when no consumer exists. */
+export async function markResearchWorkerReady(workerId: string): Promise<void> {
+  const conn = getConnection();
+  if (!conn) throw new Error("Redis is not configured for worker heartbeat");
+  await conn.set(
+    `${RESEARCH_WORKER_HEARTBEAT_PREFIX}:${workerId}`,
+    "ready",
+    "EX",
+    RESEARCH_WORKER_HEARTBEAT_TTL_SECONDS
+  );
+}
+
+export async function clearResearchWorkerReady(workerId: string): Promise<void> {
+  const conn = getConnection();
+  if (!conn) return;
+  await conn.del(`${RESEARCH_WORKER_HEARTBEAT_PREFIX}:${workerId}`);
+}
+
+export async function isResearchWorkerReady(): Promise<boolean> {
+  const conn = getConnection();
+  if (!conn) return false;
+  try {
+    let cursor = "0";
+    do {
+      const [next, keys] = await conn.scan(
+        cursor,
+        "MATCH",
+        `${RESEARCH_WORKER_HEARTBEAT_PREFIX}:*`,
+        "COUNT",
+        "20"
+      );
+      if (keys.length > 0) return true;
+      cursor = next;
+    } while (cursor !== "0");
+    return false;
+  } catch (err) {
+    logger.warn(
+      { module: "queue", err: err instanceof Error ? err.message : String(err) },
+      "Worker readiness check failed"
+    );
+    return false;
+  }
+}
+
 // ---------- Queues ----------
 
 let researchQueue: Queue | null = null;
 let emailQueue: Queue | null = null;
 let memoryQueue: Queue | null = null;
+let autonomyQueue: Queue | null = null;
 
 function getResearchQueue(): Queue | null {
   if (!researchQueue) {
@@ -84,6 +133,32 @@ function getMemoryQueue(): Queue | null {
   return memoryQueue;
 }
 
+function getAutonomyQueue(): Queue | null {
+  if (!autonomyQueue) {
+    const conn = getConnection();
+    if (!conn) return null;
+    autonomyQueue = new Queue(AUTONOMY_QUEUE_NAME, {
+      connection: conn,
+      defaultJobOptions: { removeOnComplete: 100, removeOnFail: 50 },
+    });
+  }
+  return autonomyQueue;
+}
+
+/** Register one repeatable pulse; BullMQ deduplicates its repeat key. */
+export async function scheduleAutonomyPulses(): Promise<void> {
+  const queue = getAutonomyQueue();
+  if (!queue) throw new Error("Redis is required to schedule autonomy pulses");
+  const configured = Number.parseInt(process.env.AUTONOMY_PULSE_INTERVAL_MS || "300000", 10);
+  const every = Number.isFinite(configured) ? Math.max(60_000, Math.min(configured, 3_600_000)) : 300_000;
+  await queue.add("pulse", {}, {
+    jobId: "autonomy-pulse",
+    repeat: { every },
+    removeOnComplete: 100,
+    removeOnFail: 50,
+  });
+}
+
 // ---------- Enqueue helpers ----------
 
 export async function enqueueResearch(
@@ -100,6 +175,7 @@ export async function enqueueResearch(
     "research",
     { jobId, query, userId },
     {
+      jobId,
       attempts: 3,
       backoff: { type: "exponential", delay: 5000 },
       removeOnComplete: 100,
@@ -132,7 +208,7 @@ export async function enqueueMemoryExtraction(
 ): Promise<void> {
   const queue = getMemoryQueue();
   if (!queue) return;
-  await queue.add("memory", { userId, conversation }, { attempts: 2 });
+  await queue.add("memory", { userId, conversation, observedAt: new Date().toISOString(), sourceRef: "queue:" + crypto.randomUUID() }, { attempts: 2, removeOnComplete: true, removeOnFail: true });
 }
 
 // ---------- Workers (for the worker process) ----------
@@ -176,11 +252,20 @@ export function createEmailWorker(
 }
 
 export function createMemoryWorker(
-  processor: (job: { userId: string; conversation: string }) => Promise<void>
+  processor: (job: { userId: string; conversation: string; observedAt?: string; sourceRef?: string }) => Promise<void>
 ): Worker | null {
   const conn = getConnection();
   if (!conn) return null;
   return new Worker("memory", async (job) => processor(job.data), { connection: conn });
+}
+
+export function createAutonomyWorker(processor: () => Promise<void>): Worker | null {
+  const conn = getConnection();
+  if (!conn) return null;
+  return new Worker(AUTONOMY_QUEUE_NAME, async () => processor(), {
+    connection: conn,
+    concurrency: 1,
+  });
 }
 
 // ---------- Cleanup ----------
@@ -189,5 +274,7 @@ export async function closeQueues(): Promise<void> {
   await researchQueue?.close();
   await emailQueue?.close();
   await memoryQueue?.close();
+  await autonomyQueue?.close();
   await connection?.quit();
 }
+

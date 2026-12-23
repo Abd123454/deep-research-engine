@@ -15,7 +15,7 @@ const dbStore = new Map<string, Record<string, unknown>>();
 
 const mockDb = {
   prepare: (sql: string) => {
-    const isInsert = /INSERT OR REPLACE/i.test(sql);
+    const isInsert = /INSERT(?: OR REPLACE)? INTO/i.test(sql);
     const isSelectOne = /SELECT \* FROM research_jobs WHERE id = \?/i.test(sql);
     const isSelectAll = /SELECT \* FROM research_jobs ORDER BY/i.test(sql);
     const isDelete = /DELETE FROM research_jobs WHERE id = \?/i.test(sql);

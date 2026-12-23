@@ -1,38 +1,40 @@
-// GET  /api/memories — list user's long-term memories.
-// POST /api/memories — manually add a memory.
-
 import { NextRequest, NextResponse } from "next/server";
-import * as Sentry from "@sentry/nextjs";
-import { getMemories, storeMemories, type MemoryExtraction } from "@/lib/memory-extractor";
-import { requireAuth } from "@/lib/auth";
-
-export async function GET(req: NextRequest) {
-  const authFail = requireAuth(req);
-  if (authFail) return authFail;
-
-  const memories = await getMemories(null);
-  return NextResponse.json({ ok: true, memories });
+import { getUserId, requireAuth } from "@/lib/auth";
+import { logSensitiveAction } from "@/lib/audit";
+import { eraseAllPersonalMemories, listPersonalMemories, writePersonalMemories } from "@/lib/memory-lifecycle";
+import { MemoryError, validateInput, nowIso } from "@/lib/memory-lifecycle-core";
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+const headers = { "Cache-Control": "no-store" };
+function failure(err: unknown) {
+  return NextResponse.json({ ok: false, error: err instanceof MemoryError ? err.message : "Memory storage unavailable." }, { status: err instanceof MemoryError ? err.status : 503, headers });
 }
-
+export async function GET(req: NextRequest) {
+  const auth = requireAuth(req); if (auth) return auth;
+  try { return NextResponse.json({ ok: true, memories: await listPersonalMemories(getUserId(req)) }, { headers }); }
+  catch (err) { return failure(err); }
+}
 export async function POST(req: NextRequest) {
-  const authFail = requireAuth(req);
-  if (authFail) return authFail;
-
-  let body: { memories?: unknown };
+  const auth = requireAuth(req); if (auth) return auth;
   try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ ok: false, error: "Invalid JSON." }, { status: 400 });
-  }
-  const memories: MemoryExtraction[] = Array.isArray(body.memories) ? (body.memories as MemoryExtraction[]) : [];
-  if (memories.length === 0) {
-    return NextResponse.json({ ok: false, error: "No memories provided." }, { status: 400 });
-  }
+    const body = await req.json().catch(() => { throw new MemoryError(400, "Invalid JSON."); });
+    const batch = Array.isArray(body?.memories);
+    const raw = batch ? body.memories : [body];
+    if (!raw.length || raw.length > 20) throw new MemoryError(400, "Provide 1–20 memories.");
+    const items = raw.map((item: unknown) => validateInput(item, nowIso()));
+    const userId = getUserId(req);
+    const result = await writePersonalMemories(userId, items, "manual");
+    if (result.stored) logSensitiveAction("memory.create", userId, req, { count: result.stored });
+    return NextResponse.json(batch ? { ok: true, stored: result.stored, memories: result.memories } : { ok: true, memory: result.memories[0] }, { status: result.stored ? 201 : 200, headers });
+  } catch (err) { return failure(err); }
+}
+export async function DELETE(req: NextRequest) {
+  const auth = requireAuth(req); if (auth) return auth;
   try {
-    const stored = await storeMemories(null, memories);
-    return NextResponse.json({ ok: true, stored });
-  } catch (err) {
-    Sentry.captureException(err);
-    return NextResponse.json({ ok: false, error: "Failed to store memories." }, { status: 500 });
-  }
+    const body = await req.json().catch(() => null);
+    if (body?.confirm !== "ERASE_PERSONAL_MEMORY") throw new MemoryError(400, "Explicit confirmation required.");
+    const userId = getUserId(req), count = await eraseAllPersonalMemories(userId);
+    logSensitiveAction("memory.delete", userId, req, { count });
+    return NextResponse.json({ ok: true, deleted: count, scope: "active memory storage" }, { headers });
+  } catch (err) { return failure(err); }
 }

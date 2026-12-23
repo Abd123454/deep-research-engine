@@ -9,7 +9,7 @@
 // conversation; the consent gate simply makes it a no-op.
 
 import { NextRequest, NextResponse } from "next/server";
-import * as Sentry from "@sentry/nextjs";
+import { randomUUID } from "node:crypto";
 import { extractAndStoreMemories, isMemoryExtractionEnabledAsync } from "@/lib/memory-extractor";
 import { sanitizeQuery, sanitizeInput } from "@/lib/prompt-security";
 import { getUserId, requireAuth } from "@/lib/auth";
@@ -22,8 +22,9 @@ export async function POST(req: NextRequest) {
     const userId = getUserId(req);
 
     const body = await req.json();
-    const conversation = body.conversation as { role: string; content: string }[];
-    if (!Array.isArray(conversation) || conversation.length === 0) {
+    const conversation = body?.conversation as { role: string; content: string }[];
+    const observedAt = new Date().toISOString();
+    if (!Array.isArray(conversation) || conversation.length === 0 || conversation.length > 50 || conversation.some(m => !m || typeof m.content !== "string" || m.content.length > 8000)) {
       return NextResponse.json({ ok: false, error: "No conversation provided." }, { status: 400 });
     }
 
@@ -44,7 +45,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Prompt injection defense: sanitize each message content before extraction.
-    const sanitizedConversation = conversation.map((m) => {
+    const sanitizedConversation = conversation.filter(m => m.role === "user").map((m) => {
       const injectionCheck = sanitizeQuery(m.content);
       if (injectionCheck.blocked) {
         // Skip blocked content (replace with placeholder).
@@ -58,10 +59,9 @@ export async function POST(req: NextRequest) {
       .map((m) => `${m.role}: ${m.content}`)
       .join("\n\n");
 
-    const stored = await extractAndStoreMemories(userId, text);
+    const stored = await extractAndStoreMemories(userId, text, "submitted:" + randomUUID(), observedAt);
     return NextResponse.json({ ok: true, stored });
-  } catch (err) {
-    Sentry.captureException(err);
+  } catch {
     return NextResponse.json({ ok: false, error: "Extraction failed." }, { status: 500 });
   }
 }
