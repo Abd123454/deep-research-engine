@@ -25,6 +25,8 @@ const event = (version: number, patch: Partial<{ startsAt: string; status: "conf
 });
 
 beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(now);
   state.queueAvailable = true;
   state.events = [];
   resetCalendarReadConnectorsForTest();
@@ -38,7 +40,7 @@ beforeEach(() => {
   state.db.prepare("INSERT INTO autonomy_settings(user_id,enabled) VALUES('alice',1)").run();
   setCalendarSourceAuthorization("alice", "campus-test", true);
 });
-afterEach(() => state.db.close());
+afterEach(() => { state.db.close(); vi.useRealTimers(); });
 
 describe("proactive synthetic calendar to internal reminder path", () => {
   it("detects an important change in a background pulse and writes one internal reminder", async () => {
